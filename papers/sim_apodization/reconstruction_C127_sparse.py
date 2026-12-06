@@ -1,0 +1,279 @@
+import os.path
+import pickle
+import sys
+
+current_dir = os.path.dirname(os.path.abspath(__file__))
+project_root = os.path.abspath(os.path.join(current_dir, '../..'))
+sys.path.append(project_root)
+sys.path.append(current_dir)
+
+import tifffile
+import numpy as np
+import matplotlib.pyplot as plt
+import kernels 
+import base64, xml.etree.ElementTree as ET, textwrap, binascii 
+import re 
+import copy 
+
+from OpticalSystems import System4f2D, System4f3D
+from Illumination import IlluminationPlaneWaves2D, IlluminationPlaneWaves3D
+from PatternEstimation.PatternEstimator import IlluminationPatternEstimator2D, IlluminationPatternEstimator3D
+from PatternEstimation.ModulationEstimator import ModulationPeakHeightRatioEstimator, ModulationEstimatorLeastSquares, ModulationEstimatorInversionSymmetry
+from Reconstructor import ReconstructorFourierDomain3D, ReconstructorSpatialDomain3DSliced
+from config.BFPConfigurations import BFPConfiguration
+from WienerFiltering import filter_true_wiener_sim
+from SSNRCalculator import SSNRSIM2D, SSNRWidefield2D, SSNRSIM3D
+from Apodization import TriangularApodizationSIM3D, AutocorrelationApodizationISM, AutocorrelationApodizationWidefield
+import utils, hpc_utils
+from resolution_measures import frc_one_image
+from reconstructions.read_omx_otf import read_otf
+import mrcfile
+import background_estimation
+
+Nl = 256
+Na = 51
+wavelength = 525
+px_scaled = 82
+dx = px_scaled / wavelength
+dz = 125 / wavelength
+
+NA = 1.42
+nmedium = 1.518
+alpha = np.arcsin(NA / nmedium)
+
+fx_cutoff = 2 * NA 
+fz_cutoff = nmedium * (1 - np.cos(alpha)) 
+
+rmax = Nl//2 * dx
+zmax = Na//2 * dz
+psf_size = (2 * rmax, 2 * rmax)
+psf_size3d = (2 * rmax, 2 * rmax, 2 * zmax)
+x = np.linspace(-rmax, rmax, Nl, endpoint = Nl%2)
+y = np.linspace(-rmax, rmax, Nl, endpoint = Nl%2)
+z = np.linspace(-zmax, zmax, Na, endpoint = Na%2)
+# zl = np.linspace(-zmax, zmax, Na, endpoint = Na%2)
+
+fx = np.fft.fftfreq(Nl, d=dx)
+fy = np.fft.fftfreq(Nl, d=dx)
+fz = np.fft.fftfreq(Na, d=dz)
+
+
+psf = read_otf(current_dir + '/OTF/FITC_514_60xOil-RT_20160222_03.tiff', [x, y, z], (dx, dz), band = 0, wavelength=wavelength)
+# _, _, slider = utils.imshow3D(psf, axis='x', vmin=0, vmax=np.amax(psf), cmap='gray')
+# plt.show()
+with mrcfile.open(current_dir + '/20171101_3_C127_H3K4me3-rbA488_DAPI_07.dv', permissive=True) as mrc:
+    data = mrc.data
+
+shape = data.shape
+print(data.shape)
+data = data.reshape(3, -1, 5, 2, shape[1], shape[2])
+# fig, axes, slider = utils.imshow3D(data[0, :, 0, 0], axis='x')
+# plt.show()
+stack = data[:, :, :, 1, ... ]
+stack = np.moveaxis(stack, (1,), (4, ))
+stack = stack[..., stack.shape[4]//2 - Na//2: stack.shape[4]//2 + Na//2+1]
+print(stack.shape)
+
+# plt.hist(stack[0, 0, ..., 0], bins=100)
+# plt.show()
+
+
+offset=600
+gain=6
+substack = stack[0, 0, ..., 0]
+
+gain = utils.estimate_gain_given_offset(substack, offset, edge=20)
+stack = (np.float64(stack) - offset)/gain
+stack = np.where(stack <0, 0, stack)
+substack = stack[0, 0, ..., 0]
+frc1 = frc_one_image(
+    stack[0, 0, ..., 0],
+    num_bins=Nl//2+1
+)
+
+# plt.plot(frc1[0], frc1[1], label='After correction')
+# plt.xlabel('Spatial frequency, $1/\lambda$')
+# plt.ylabel('FRC')
+# plt.legend()
+# plt.show()
+
+# _, _, slider = utils.imshow3D(stack[0, 0], cmap='gray')
+# # plt.imshow(stack[0, 0, ...,  Na//2], cmap='gray')
+# plt.show()
+
+# plt.imshow(np.log1p(np.abs(hpc_utils.wrapped_fftn(stack[0, 0])))[..., Na//2], cmap='gray')
+# plt.title('Raw image')
+# plt.show()
+optical_system3D = System4f3D(alpha = alpha, refractive_index_sample=nmedium, refractive_index_medium=nmedium, high_NA=True, vectorial=True)
+optical_system3D.compute_psf_and_otf((psf_size3d, (Nl, Nl, Na)))
+optical_system3D.psf=psf
+ideal_otf = AutocorrelationApodizationWidefield(optical_system3D).apodization_function
+otf_filtered = np.where(np.abs(ideal_otf) > 10**-6, optical_system3D._otf, 0)
+optical_system3D.otf = otf_filtered
+# fig, ax, slider = utils.imshow3D(np.log1p(10**4 * np.abs(optical_system3D._otf)), axis='x', vmin=0, vmax=np.log1p(10**4), cmap='gray')
+# plt.show()
+
+# fig, ax = plt.subplots(1, 2)
+# ax[0].imshow((optical_system3D.psf[:, Nl//2, :]).T, cmap='gray', origin='lower')
+# ax[0].set_title('Optical system PSF (max projection)')
+# ax[1].imshow((psf.real[:, Nl//2, :]).T, cmap='gray', origin='lower')
+# ax[1].set_title('OTF-based PSF')
+# plt.show()
+
+optical_system = System4f2D(alpha = alpha, refractive_index=nmedium, high_NA=True, vectorial=True)
+optical_system.compute_psf_and_otf((psf_size, Nl))
+print("Photon count per pixel:", np.sum(stack) / np.prod(stack.shape[2:]))
+
+from windowing import make_mask_cosine_edge2d
+windowing_mask = make_mask_cosine_edge2d(stack.shape[2:-1], 20)
+stack = stack * windowing_mask[None, None, ..., None]
+configurations = BFPConfiguration(refraction_index=nmedium)
+
+FORCE_RECOMPUTE = True
+
+illumination_file = current_dir + '/illumination_patterns/illumination_sparse.pkl'
+if os.path.exists(illumination_file) and not FORCE_RECOMPUTE:
+    with open(illumination_file, 'rb') as f:
+        illumination = IlluminationPlaneWaves3D.load(illumination_file)
+    print(f"Loaded existing illumination file.")
+
+else:
+    print("Estimating illumination pattern")
+    illumination = configurations.get_2_oblique_s_waves_and_s_normal(
+    alpha-0.2, 
+    1, 1,
+    Mr=3,
+    Mt=5, 
+    angles=(135 / 180 * np.pi , 15/180 * np.pi, 75/180 * np.pi),
+    dimensionality=3
+    ) 
+    # illumination = IlluminationPlaneWaves2D.init_from_3D(illumination.project_in_quasi_2D())
+
+    illumination.set_spatial_shifts_diagonally()
+
+    pattern_estimator = IlluminationPatternEstimator3D(
+        illumination=illumination,
+        optical_system=optical_system3D,
+        peak_estimation_method = 'cross_correlation',
+        phase_estimation_method = 'zero_order_subtraction',
+        modulation_coefficients_method = 'ratios_inversion',
+        peak_search_area_size=10,
+        zooming_factor=100, 
+        max_iterations=2, 
+        debug_info_level=1, 
+        modulation_debug_info_level = 2, 
+        phase_debug_info_level = 1, 
+        first_order_peaks=False, 
+        first_order_phases=True,
+        treat_composite_orders_separately_for_modulation=False, 
+        correct_peak_position=True, 
+        enforce_unitary=False, 
+        assume_uniform_shifts=False,
+        n_strongest=1000, 
+        SSNRc=0.1,
+
+    )
+
+    illumination = pattern_estimator.estimate_illumination_parameters(
+        stack
+    )
+
+    illumination.save(illumination_file)
+    print(f"Saved estimated illumination pattern.")
+
+# quit()
+# modulation_estimator = ModulationEstimatorLeastSquares(
+#     illumination=illumination,
+#     optical_system=optical_system3D, 
+#     debug_info_level=1, 
+# )
+modulation_estimator = ModulationEstimatorInversionSymmetry(
+    illumination=illumination,
+    optical_system=optical_system3D, 
+    debug_info_level=2, 
+    treat_composite_orders_separately=True,
+    SSNRc=0.1
+)
+modulations = modulation_estimator.estimate_modulations(stack, downsample_factor=1)
+print("Estimated modulations:", modulations)
+# illumination.update_amplitudes(modulations, from_projected=False)
+# illumination.save(illumination_file)
+
+optical_system.upsample(2)
+optical_system3D.upsample(2)
+stack = np.array([np.array([utils.upsample(image, factor=2, add_shot_noize=True) for image in  one_rotation]) for one_rotation in stack], dtype=np.float32)
+
+illumination_widefield = configurations.get_widefield()
+illumination_widefield = IlluminationPlaneWaves2D.init_from_3D(
+    illumination_widefield, dimensions=(1, 1)
+)
+
+illumination_reconstruction = copy.deepcopy(illumination)
+for key, harmonic in illumination_reconstruction.harmonics.items():
+    if key[1] == (0, 0, 0):
+        continue
+    elif np.abs(key[1][2]) == 1:
+        harmonic.amplitude  = 10 * illumination_reconstruction.harmonics[key].amplitude
+    else:
+        harmonic.amplitude  = 7 * illumination_reconstruction.harmonics[key].amplitude
+
+illumination_reconstruction = illumination_reconstruction.project_in_quasi_2D()
+# reconstructor = ReconstructorFourierDomain2D(illumination, optical_system, return_ft=True, unitary=False)
+# reconstructed = reconstructor.reconstruct(stack)
+kernel = kernels.combined_low_pass_notch_kernel(11, 11) 
+# kernel = kernels.sinc_kernel2d(9)
+reconstructor = ReconstructorSpatialDomain3DSliced(illumination_reconstruction, optical_system3D, kernel, unitary=False)
+# reconstructor = ReconstructorFourierDomain3D(illumination, optical_system3D, return_ft=False, unitary=False)
+reconstructed = reconstructor.reconstruct(stack).real
+
+fig, ax, slider = utils.imshow3D(reconstructed)
+# plt.show()
+# # fig, ax = plt.subplots(1, 2)
+# # ax[0].imshow(np.log1p(10**3 * np.abs(reconstructed)).T, cmap='gray', origin='lower')
+# # ax[1].imshow(np.real(hpc_utils.wrapped_ifftn(reconstructed)).T, cmap='gray', origin='lower')
+# # plt.show()
+
+# ssnr_calculator = SSNRSIM3D(illumination, optical_system3D, kernel=kernel)
+ssnr_calculator = SSNRSIM3D(illumination, optical_system3D, kernel=kernel, illumination_reconstruction=illumination_reconstruction, imperfect_phase_shifts=True)
+
+slider = utils.imshow3D(np.log1p(10**5 * np.abs(ssnr_calculator.ssnri)))
+plt.show()
+# del ReconstructorFourierDomain3D
+del reconstructor
+del stack 
+del windowing_mask
+
+pickle.dump(ssnr_calculator, open(current_dir + '/ssnr_calculator_sparse.pkl', 'wb'))
+filtered_ft, _, _ = filter_true_wiener_sim(
+    hpc_utils.wrapped_fftn(reconstructed), 
+    ssnr_calculator,    
+    match_high_frequencies=True
+)
+pickle.dump(filtered_ft, open(current_dir + '/filtered_ft_sparse.pkl', 'wb'))
+
+filtered = hpc_utils.wrapped_ifftn(filtered_ft).real
+fig, ax, slider = utils.imshow3D(filtered, cmap='gray')
+# plt.show()
+
+# apodization_triangular = TriangularApodizationSIM3D(optical_system3D, illumination, Ndense=101)
+apodization_autocorrelation = AutocorrelationApodizationISM(optical_system3D, optical_system3D)
+
+# apodized_triangular_ft = apodization_triangular.apodization_function * filtered_ft
+# apodized_triangular = hpc_utils.wrapped_ifftn(apodized_triangular_ft).real
+
+apodized_autocorrelation_ft = apodization_autocorrelation.apodization_function * filtered_ft
+apodized_autocorrelation = hpc_utils.wrapped_ifftn(apodized_autocorrelation_ft).real
+
+fig, ax = plt.subplots(1, 1)
+# ax[0].imshow(apodized_triangular[:, :, apodized_triangular.shape[2] // 2], cmap='gray', origin='lower')
+ax.imshow(apodized_autocorrelation[:, :, apodized_autocorrelation.shape[2] // 2], cmap='gray', origin='lower')
+
+slider_apodized = utils.wrap_axes3d(
+    ax,
+     [  apodized_autocorrelation],
+    axis='z',
+)
+
+plt.show()
+
+

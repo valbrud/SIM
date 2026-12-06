@@ -25,7 +25,7 @@ plt.rcParams['ytick.labelsize'] = 30    # Font size for y-tick labels
 plt.rcParams['legend.fontsize'] = 20    # Font size for legend
 
 configurations = BFPConfiguration(refraction_index=1.5)
-
+wavelength = 509
 alpha = 2 * np.pi / 5
 theta = np.arcsin(0.9 * np.sin(alpha))
 NA = 1.5 * np.sin(alpha)
@@ -34,7 +34,9 @@ dy = dx
 N = 301
 max_r = N // 2 * dx
 x = np.linspace(-max_r, max_r, N)
-airy = x * 2 * NA / 1.22 
+# airy = x * 2 * NA / 1.22 
+axis_l = x *wavelength
+
 fx = np.linspace(-1 / (2 * dy), 1 / (2 * dy), N)
 fr = fx[N//2:]/(2 * NA)
 
@@ -83,7 +85,7 @@ print("Neg A hex: ", np.amin(epsfA))
 print("Neg Wf hex: ", np.amin(ewfA))
 a = 100
 
-airy_cut = airy[N//2-a:N//2+a+1]
+axis_l_cut = axis_l[N//2-a:N//2+a+1]
 
 epsf1z= epsf1[N//2-a:N//2+a+1, N//2-a:N//2+a+1]
 epsf04z= epsf04[N//2-a:N//2+a+1, N//2-a:N//2+a+1]
@@ -117,21 +119,21 @@ axes[1, 2].set_axis_off()
 # fig.savefig(os.path.join(current_dir, "effective_PSF_hexagonal2D.png"), bbox_inches='tight')
 
 # fig, axes=plt.subplots(figsize=(10, 8))
-axes[2, 0].plot(airy_cut, epsf1[N//2, N//2-a:N//2+a+1], label= 'p=1')
-axes[2, 0].plot(airy_cut, epsf04[N//2, N//2-a:N//2+a+1], label= 'p=0.4')
-axes[2, 0].plot(airy_cut, epsfA[N//2, N//2-a:N//2+a+1], label='auto')
-axes[2, 0].plot(airy_cut, ewfA[N//2, N//2-a:N//2+a+1], label='wf')
-fwhm1hex = compute_fwhm(airy_cut, epsf1[N//2, N//2-a:N//2+a+1])
-fwhm04hex = compute_fwhm(airy_cut, epsf04[N//2, N//2-a:N//2+a+1])
-fwhmAhex = compute_fwhm(airy_cut, epsfA[N//2, N//2-a:N//2+a+1])
-fwhmWfhex = compute_fwhm(airy_cut, ewfA[N//2, N//2-a:N//2+a+1])
+axes[2, 0].plot(axis_l_cut, epsf1[N//2, N//2-a:N//2+a+1], label= 'p=1')
+axes[2, 0].plot(axis_l_cut, epsf04[N//2, N//2-a:N//2+a+1], label= 'p=0.4')
+axes[2, 0].plot(axis_l_cut, epsfA[N//2, N//2-a:N//2+a+1], label='auto')
+axes[2, 0].plot(axis_l_cut, ewfA[N//2, N//2-a:N//2+a+1], label='wf')
+fwhm1hex = compute_fwhm(axis_l_cut, epsf1[N//2, N//2-a:N//2+a+1])
+fwhm04hex = compute_fwhm(axis_l_cut, epsf04[N//2, N//2-a:N//2+a+1])
+fwhmAhex = compute_fwhm(axis_l_cut, epsfA[N//2, N//2-a:N//2+a+1])
+fwhmWfhex = compute_fwhm(axis_l_cut, ewfA[N//2, N//2-a:N//2+a+1])
 print("FWHM p=1:", fwhm1hex)
 print("FWHM p=0.4:", fwhm04hex)
 print("FWHM auto:", fwhmAhex)
 print("FWHM wf:", fwhmWfhex)
 axes[2, 0].legend()
 axes[2, 0].set_aspect(1/axes[2, 0].get_data_ratio())
-axes[2, 0].set_xlabel('r [Airy units]')
+axes[2, 0].set_xlabel('r [axis_l units]')
 axes[2, 0].set_ylabel('Intensity [a.u.]')
 # fig.savefig(os.path.join(current_dir, "effective_PSF_hexagonal_slice_2D.png"), bbox_inches='tight')
 
@@ -178,37 +180,37 @@ im12 = axes[1, 2].imshow(epsfAz)
 # fig.savefig(os.path.join(current_dir, "effective_PSF_square2D.png"), bbox_inches='tight')
 
 # fig, axes=plt.subplots(1, 2, figsize=(10, 8))
-axes[2, 1].plot(airy_cut, epsf1[N//2, N//2-a:N//2+a+1], label= 'p=1')
-axes[2, 1].plot(airy_cut, epsf04[N//2, N//2-a:N//2+a+1], label= 'p=0.4')
-axes[2, 1].plot(airy_cut, epsfA[N//2, N//2-a:N//2+a+1], label='auto')
-axes[2, 1].plot(airy_cut, ewfA[N//2, N//2-a:N//2+a+1], label='wf')
-fwhm1sq = compute_fwhm(airy_cut, epsf1[N//2, N//2-a:N//2+a+1])
-fwhm04sq = compute_fwhm(airy_cut, epsf04[N//2, N//2-a:N//2+a+1])
-fwhmAsq = compute_fwhm(airy_cut, epsfA[N//2, N//2-a:N//2+a+1])
-fwhmWfsq = compute_fwhm(airy_cut, ewfA[N//2, N//2-a:N//2+a+1])
+axes[2, 1].plot(axis_l_cut, epsf1[N//2, N//2-a:N//2+a+1], label= 'p=1')
+axes[2, 1].plot(axis_l_cut, epsf04[N//2, N//2-a:N//2+a+1], label= 'p=0.4')
+axes[2, 1].plot(axis_l_cut, epsfA[N//2, N//2-a:N//2+a+1], label='auto')
+axes[2, 1].plot(axis_l_cut, ewfA[N//2, N//2-a:N//2+a+1], label='wf')
+fwhm1sq = compute_fwhm(axis_l_cut, epsf1[N//2, N//2-a:N//2+a+1])
+fwhm04sq = compute_fwhm(axis_l_cut, epsf04[N//2, N//2-a:N//2+a+1])
+fwhmAsq = compute_fwhm(axis_l_cut, epsfA[N//2, N//2-a:N//2+a+1])
+fwhmWfsq = compute_fwhm(axis_l_cut, ewfA[N//2, N//2-a:N//2+a+1])
 print("FWHM p=1:", fwhm1sq)
 print("FWHM p=0.4:", fwhm04sq)
 print("FWHM auto:", fwhmAsq)
 print("FWHM wf:", fwhmWfsq)
 axes[2, 1].legend()
 axes[2, 1].set_aspect(1/axes[2, 1].get_data_ratio())
-axes[2, 1].set_xlabel('r [Airy units]')
+axes[2, 1].set_xlabel('r [axis_l units]')
 # axes[2, 1].set_ylabel('PSF intensity [a.u.]')
 # axes[2, 1].set_title("x=0")
-axes[2, 2].plot(airy_cut * 2 **0.5, np.diag(epsf1)[N//2-a:N//2+a+1], label= 'p=1')
-axes[2, 2].plot(airy_cut * 2 **0.5, np.diag(epsf04)[N//2-a:N//2+a+1], label= 'p=0.4')
-axes[2, 2].plot(airy_cut * 2**0.5, np.diag(epsfA)[N//2-a:N//2+a+1], label='auto')
-axes[2, 2].plot(airy_cut * 2**0.5, np.diag(ewfA)[N//2-a:N//2+a+1], label='wf')
-fwhm1sqd = compute_fwhm(airy_cut * 2**0.5, np.diag(epsf1)[N//2-a:N//2+a+1])
-fwhm04sqd = compute_fwhm(airy_cut * 2**0.5, np.diag(epsf04)[N//2-a:N//2+a+1])
-fwhmAsqd = compute_fwhm(airy_cut * 2**0.5, np.diag(epsfA)[N//2-a:N//2+a+1])
-fwhmWfsqd = compute_fwhm(airy_cut * 2**0.5, np.diag(ewfA)[N//2-a:N//2+a+1])
+axes[2, 2].plot(axis_l_cut * 2 **0.5, np.diag(epsf1)[N//2-a:N//2+a+1], label= 'p=1')
+axes[2, 2].plot(axis_l_cut * 2 **0.5, np.diag(epsf04)[N//2-a:N//2+a+1], label= 'p=0.4')
+axes[2, 2].plot(axis_l_cut * 2**0.5, np.diag(epsfA)[N//2-a:N//2+a+1], label='auto')
+axes[2, 2].plot(axis_l_cut * 2**0.5, np.diag(ewfA)[N//2-a:N//2+a+1], label='wf')
+fwhm1sqd = compute_fwhm(axis_l_cut * 2**0.5, np.diag(epsf1)[N//2-a:N//2+a+1])
+fwhm04sqd = compute_fwhm(axis_l_cut * 2**0.5, np.diag(epsf04)[N//2-a:N//2+a+1])
+fwhmAsqd = compute_fwhm(axis_l_cut * 2**0.5, np.diag(epsfA)[N//2-a:N//2+a+1])
+fwhmWfsqd = compute_fwhm(axis_l_cut * 2**0.5, np.diag(ewfA)[N//2-a:N//2+a+1])
 # print("FWHM p=1:", fwhm1sqd)
 # print("FWHM p=0.4:", fwhm04sqd)
 # print("FWHM auto:", fwhmAsqd)
 # print("FWHM wf:", fwhmWfsqd)
 axes[2, 2].legend()
-axes[2, 2].set_xlabel('r [Airy units]')
+axes[2, 2].set_xlabel('r [axis_l units]')
 # axes[2, 2].set_ylabel('PSF intensity [a.u.]')
 axes[2, 2].set_aspect(1/axes[2, 2].get_data_ratio())
 plt.colorbar(im00, ax=axes[0, 0], fraction=0.046, pad=0.04, format='%.2f')
@@ -219,5 +221,5 @@ plt.colorbar(im11, ax=axes[1, 1], fraction=0.046, pad=0.04, format='%.2f')
 plt.colorbar(im12, ax=axes[1, 2], fraction=0.046, pad=0.04, format='%.2f')
 plt.tight_layout()
 # axes[2, 2].set_title("x=y")
-# fig.savefig(os.path.join(current_dir, "Figures/simulations/effective_PSF2D.png"), bbox_inches='tight')
+fig.savefig(os.path.join(current_dir, "Figures/simulations/effective_PSF2D.png"), bbox_inches='tight')
 plt.show()

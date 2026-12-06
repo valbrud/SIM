@@ -530,8 +530,8 @@ class SSNRSIM(SSNRBase):
 
     def compute_cut_off_lateral(self):
         fR = 2 * self.optical_system.nm * np.sin(self.optical_system.alpha)
-        fourier_peaks_wavevectors = np.array([spatial_wave.wavevector for spatial_wave in self.illumination.waves.values()])
-        fI = np.max(np.array([(wavevector[0] ** 2 + wavevector[1] ** 2) ** 0.5 for wavevector in fourier_peaks_wavevectors]))
+        fourier_peaks_wavevectors = np.array([spatial_wave.wavevector for spatial_wave in self.illumination.harmonics.values()])
+        fI = np.max(np.array([(wavevector[0] ** 2 + wavevector[1] ** 2) ** 0.5 / (2 * np.pi) for wavevector in fourier_peaks_wavevectors]))
         return fR + fI
 
     def compute_ssnr_waterline_measure(self, factor=10):
@@ -763,10 +763,12 @@ class SSNRSIM3D(SSNRSIM):
         return np.array(averaged_slices).T
 
     def compute_cut_off_axial(self):
-        fR = self.optical_system.nm * (np.sqrt(1 - np.cos(self.optical_system.alpha)))
-        fourier_peaks_wavevectors = np.array([spatial_wave.wavevector for spatial_wave in self.illumination.waves.values()])
-        fI = np.max(np.array([wavevector[2] ** 2 for wavevector in fourier_peaks_wavevectors])) ** 0.5
-        return fR + fI
+        nm = self.optical_system.nm
+        ns = self.optical_system.ns
+        fO = (ns - np.sqrt(ns**2 - self.optical_system.NA**2))
+        fourier_peaks_wavevectors = np.array([spatial_wave.wavevector for spatial_wave in self.illumination.harmonics.values()])
+        fI = np.max(np.array([wavevector[2] ** 2 for wavevector in fourier_peaks_wavevectors])) ** 0.5 / (2 * np.pi)
+        return fO + fI
     
     def plot_effective_kernel_and_otf(self, m=(0, (0, 0, 0))):
         fig, ax = plt.subplots(1, 2)
@@ -923,60 +925,152 @@ class SSNRSIMGLS3D(SSNRSIMGLS, SSNRSIM3D):
                          neglect_cross_correlation=neglect_cross_correlation)
 
 class SSNRSIM2D4F(SSNRSIM2D):
+    """
+    SSNR of the reduced scheme [widefield, one structured image per rotation], for the three
+    reconstructions of Reconstructor.ReconstructorFourierDomain2D4F.reconstruct(scheme=...).
+
+    Notation (per rotation r, band frequency q, K = illumination wavevector, p = intensity weight):
+        w(x)    = |g(x)|^2
+        D(q)    = |g(q)|^2 + sum_r [kernel_r(q) + kernel_r(-q)]       (3x3 'Dj' before normalisation)
+        D_r(q)  = D(q) - kernel_r(-q)                                 (D without rotation r's own mirror band)
+
+    Band kernels (= 1 / variance of the band estimate, cross-covariances neglected):
+        '3x3' : plus/minus bands
+                Var = [ 1/(p^2 w(q-K)) + 1/w(q-K)   + |a_m|^2 / w(q-2K)   ] / |a_p|^2
+        '4x3' : '3x3' + one centre band per rotation (S(q) used for the central f(q)):
+                Var_c = 1/(p^2 w(q)) + |a_m|^2/w(q-K) + |a_p|^2/w(q+K)
+                -> kernel_c = p^2 w(q) w(q-K) w(q+K) / [ w(q-K) w(q+K) + p^2 w(q) (|a_m|^2 w(q+K) + |a_p|^2 w(q-K)) ]
+                   (= S57; at q = 0, p = 1: g(K)^2 / (2 a^2 + g(K)^2), S58)
+        '6x4' : '4x3' centre bands + improved plus/minus bands
+                Var = [ 1/(p^2 w(q-K)) + 1/D_r(q-K) + |a_m|^2 / D_r(q-2K) ] / |a_p|^2
+                 the widefield estimates of f(q-K), f(q-2K) are replaced by the full first-pass
+                 estimates, so their noise is 1/D instead of 1/w; used on the '3x3' support
+                 (|g(q-K)|, |g(q-2K)| > numeric_noise).
+
+    Dominant terms: where many bands overlap at q-K, D_r(q-K) >> p^2 w(q-K), and with
+    D_r(q-2K) ~ w(q-2K) the '6x4' kernel tends to
+        p^2 |a_p|^2 w(q-K) w(q-2K) / ( w(q-2K) + p^2 |a_m|^2 w(q-K) ),
+    i.e. the '3x3' kernel with (1 + p^2) -> 1: a gain of (1 + p^2) (= 2 for p = 1) at the
+    highest frequencies. At mid frequencies the 1/D_r(q-K) term is not negligible, so the
+    full three-term expression is used.
+    """
+
+    SCHEMES = ('3x3', '4x3', '6x4')
+
     def __init__(self, illumination: PlaneWavesSIM,
-                 optical_system:OpticalSystems.OpticalSystem,
-                 kernel: np.ndarray=None,
-                 readout_noise_variance:float=0,
+                 optical_system: OpticalSystems.OpticalSystem,
+                 kernel: np.ndarray = None,
+                 readout_noise_variance: float = 0,
                  effective_otfs={},
                  effective_kernels_ft={},
-                 save_memory=False, 
-                 illumination_reconstruction=None, 
-                 imperfect_phase_shifts=False, 
-                 p = 1, 
-                 numeric_noise=1e-3
+                 save_memory=False,
+                 illumination_reconstruction=None,
+                 imperfect_phase_shifts=False,
+                 p=1,
+                 numeric_noise=1e-3,
+                 scheme='3x3'
                  ):
-        # p is an intensity weigting parameter
+        if scheme not in self.SCHEMES:
+            raise ValueError(f"scheme must be one of {self.SCHEMES}, got {scheme!r}")
+        # p is an intensity weighting parameter
         self.p = p
         self.numeric_noise = numeric_noise
+        self.scheme = scheme
 
         illumination_expanded = IlluminationNPhotonSIM2D.init_from_linear_illumination(illumination, nphoton=2)
         for harmonic in illumination_expanded.harmonics:
             illumination_expanded.harmonics[harmonic].amplitude = 1
         effective_kernels_ft = illumination_expanded.compute_effective_kernels(optical_system.psf, optical_system.psf_coordinates)[1]
-    
-        super().__init__(illumination, 
-                         optical_system, 
-                         kernel=kernel, 
-                         readout_noise_variance=readout_noise_variance, 
-                         effective_otfs=effective_otfs, 
-                         effective_kernels_ft=effective_kernels_ft, 
-                         save_memory=save_memory, 
-                         illumination_reconstruction=illumination_reconstruction, 
+
+        super().__init__(illumination,
+                         optical_system,
+                         kernel=kernel,
+                         readout_noise_variance=readout_noise_variance,
+                         effective_otfs=effective_otfs,
+                         effective_kernels_ft=effective_kernels_ft,
+                         save_memory=save_memory,
+                         illumination_reconstruction=illumination_reconstruction,
                          imperfect_phase_shifts=imperfect_phase_shifts)
         self._compute_ssnri()
 
+    # ------------------------------------------------------------------ helpers
+    def _shift_by_k(self, array_ft, r, steps):
+        """shifted(q) = array_ft(q - steps*K_r), same convention as in the reconstructor."""
+        if not hasattr(self, '_phase_modulation_patterns'):
+            self._phase_modulation_patterns = self.illumination.get_phase_modulation_patterns(self.optical_system.psf_coordinates)
+        pattern = self._phase_modulation_patterns[r, (-2, 0)]
+        modulation = pattern.conjugate() ** steps if steps >= 0 else pattern ** (-steps)
+        return hpc_utils.wrapped_fftn(hpc_utils.wrapped_ifftn(array_ft) * modulation)
+
+    def _amplitudes(self, r):
+        a0 = self.illumination.harmonics[(r, (0, 0))].amplitude
+        a_m = self.illumination.harmonics[(r, (-2, 0))].amplitude / a0
+        a_p = self.illumination.harmonics[(r, (2, 0))].amplitude / a0
+        return a_m, a_p
+
+    def _kernel_plus_3x3(self, r):
+        """Original 3x3 band kernel of rotation r (unchanged)."""
+        otf_m = self.effective_kernels_ft[(r, (-2, 0))]     # g(q - K)
+        otf_mm = self.effective_kernels_ft[(r, (-4, 0))]    # g(q - 2K)
+        a_m, a_p = self._amplitudes(r)
+        return (np.abs(self.p)**2 * np.abs(otf_mm)**2 * np.abs(otf_m)**2 * np.abs(a_p)**2
+                / ((np.abs(self.p)**2 + 1) * np.abs(otf_mm)**2 + np.abs(self.p)**2 * np.abs(otf_m)**2 * np.abs(a_m)**2 + self.numeric_noise))
+
+    def _kernel_plus_6x4(self, r, D_without_own_mirror):
+        """6x4 band kernel of rotation r:  |a_p|^2 / ( 1/(p^2 w(q-K)) + 1/D_r(q-K) + |a_m|^2/D_r(q-2K) )."""
+        w_S = np.abs(self.effective_kernels_ft[(r, (-2, 0))])**2                        # w(q - K)
+        D_at_q_minus_K = np.clip(self._shift_by_k(D_without_own_mirror, r, +1).real, 0, None)
+        D_at_q_minus_2K = np.clip(self._shift_by_k(D_without_own_mirror, r, +2).real, 0, None)
+        a_m, a_p = self._amplitudes(r)
+        tiny = self.numeric_noise**2
+        support = np.where((np.abs(self.effective_kernels_ft[(r, (-2, 0))]) > self.numeric_noise)
+                           & (np.abs(self.effective_kernels_ft[(r, (-4, 0))]) > self.numeric_noise), 1, 0)
+        return support * np.abs(a_p)**2 / (1 / (np.abs(self.p)**2 * w_S + tiny)
+                                           + 1 / (D_at_q_minus_K + tiny)
+                                           + np.abs(a_m)**2 / (D_at_q_minus_2K + tiny))
+
+    def _kernel_centre(self, r):
+        """Centre band of rotation r (S57):  1 / [ 1/(p^2 w(q)) + |a_m|^2/w(q-K) + |a_p|^2/w(q+K) ]."""
+        otf_0 = self.effective_kernels_ft[(0, (0, 0))]
+        otf_m = self.effective_kernels_ft[(r, (-2, 0))]
+        otf_p = self.effective_kernels_ft[(r, (2, 0))]
+        w_0, w_m1, w_p1 = np.abs(otf_0)**2, np.abs(otf_m)**2, np.abs(otf_p)**2
+        a_m, a_p = self._amplitudes(r)
+        p2 = np.abs(self.p)**2
+        support = np.where((np.abs(otf_0) > self.numeric_noise) & (np.abs(otf_m) > self.numeric_noise)
+                           & (np.abs(otf_p) > self.numeric_noise), 1, 0)
+        return support * p2 * w_0 * w_m1 * w_p1 / (w_m1 * w_p1 + p2 * w_0 * (np.abs(a_m)**2 * w_p1 + np.abs(a_p)**2 * w_m1)
+                                                   + self.numeric_noise**2)
+
+    # ------------------------------------------------------------------ SSNR
     def _compute_Dj(self):
-        dj = np.zeros(self.optical_system.otf.shape, dtype=np.complex128)
         norm = self.illumination.Mr + 1
-        dj += np.abs(self.effective_kernels_ft[(0, (0, 0))])**2 
-        for r in range(self.illumination.Mr):
-            otf_p = self.effective_kernels_ft[(r, (2, 0))]
-            otf_m = self.effective_kernels_ft[(r, (-2, 0))]
-            otf_pp = self.effective_kernels_ft[(r, (4, 0))]
-            otf_mm = self.effective_kernels_ft[(r, (-4, 0))]
-            a0 = self.illumination.harmonics[(r, (0, 0))].amplitude 
-            a_m = self.illumination.harmonics[(r, (-2, 0))].amplitude / a0 
-            a_p = self.illumination.harmonics[(r, (2, 0))].amplitude / a0 
-            kernel_plus = np.abs(self.p)**2 * np.abs(otf_mm)**2 * np.abs(otf_m)**2 * np.abs(a_p)**2 / ((np.abs(self.p)**2 + 1) * np.abs(otf_mm)**2 + np.abs(self.p)**2 * np.abs(otf_m)**2 * np.abs(a_m)**2 + self.numeric_noise)
-            dj += kernel_plus
-            dj += np.flip(kernel_plus, axis=(0, 1)).conjugate()
-        return 4 / (self.p + 1)**2 * dj / norm
+        zero_band = np.abs(self.effective_kernels_ft[(0, (0, 0))])**2
+
+        kernels_3x3 = [self._kernel_plus_3x3(r) for r in range(self.illumination.Mr)]
+        dj_3x3 = np.copy(zero_band)
+        for kernel_plus in kernels_3x3:
+            dj_3x3 += kernel_plus + np.flip(kernel_plus, axis=(0, 1))
+
+        centre_bands = sum(self._kernel_centre(r) for r in range(self.illumination.Mr))
+
+        match self.scheme:
+            case '3x3':
+                dj = dj_3x3
+            case '4x3':
+                dj = dj_3x3 + centre_bands
+            case '6x4':
+                dj = np.copy(zero_band) + centre_bands
+                for r, kernel_3x3 in enumerate(kernels_3x3):
+                    D_without_own_mirror = dj_3x3 - np.flip(kernel_3x3, axis=(0, 1))
+                    kernel_plus = self._kernel_plus_6x4(r, D_without_own_mirror)
+                    dj += kernel_plus + np.flip(kernel_plus, axis=(0, 1))
+
+        return (4 / (self.p + 1)**2 * dj / norm).astype(np.complex128)
 
     def _compute_Vj(self):
         return self.dj
-
-
-
+    
 class SSNRSIM2D6F(SSNRSIM2D):
     def __init__(self, illumination: PlaneWavesSIM,
                  optical_system:OpticalSystems.OpticalSystem,

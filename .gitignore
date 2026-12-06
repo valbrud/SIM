@@ -3,6 +3,8 @@
 *.lock*
 *.pyc
 *.pyo
+*.otf
+*.dv
 .idea/
 env/
 .venv/

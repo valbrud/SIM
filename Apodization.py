@@ -38,7 +38,7 @@ import scipy
 from VectorOperations import VectorOperations
 import matplotlib.pyplot as plt
 from Dimensions import DimensionMetaAbstract
-from OpticalSystems import System4f3DCoherent
+from OpticalSystems import System4f3DCoherent, System4f3D
 from SSNRCalculator import SSNRSIM2D, SSNRSIM3D
 
 class ApodizationSIM(metaclass=DimensionMetaAbstract):
@@ -435,3 +435,47 @@ class AutocorrelationApodizationSIM3D(AutocorrelationApodizationSIM, Apodization
         # fig, ax, slider = utils.imshow3D(filled_volume, cmap='gray', mode='real', vmin=0, vmax=1)
         # plt.show()
         return np.float64(filled_volume)
+
+class AutocorrelationApodizationISMpSIM3D(AutocorrelationApodizationISM):
+    dimensionality = 3
+    def __init__(self, optical_system_base, q_cut_off_lateral, q_cut_off_axial, scaling=1.0):
+        # Solve, in radians, for alpha1 and alpha2 from
+        #   nmedium * (1 - cos(alpha1) + 1 - cos(alpha2)) = cut_off_axial
+        #   2 * nmedium * (sin(alpha1) + sin(alpha2)) = cut_off_axial.
+        # The equations are symmetric, so the two returned angles can be swapped.
+        nmedium = optical_system_base.nm
+        nsample = optical_system_base.ns
+        print("fc axial", q_cut_off_axial)
+        print("fc lateral", q_cut_off_lateral)
+        
+
+        print("fc axial", q_cut_off_axial)
+        print("fc lateral", q_cut_off_lateral)
+        
+        sum_cos = 2 - q_cut_off_axial /  nmedium
+        sum_sin = q_cut_off_lateral / (2 * nmedium) 
+        print(sum_cos)
+        print(sum_sin)
+        resultant = np.hypot(sum_cos, sum_sin)
+
+        half_sum = np.arctan2(sum_sin, sum_cos)
+        cos_half_difference = np.clip(resultant / 2, -1, 1)
+        half_difference = np.arccos(cos_half_difference)
+        alpha1 = half_sum + half_difference
+        alpha2 = half_sum - half_difference
+
+        print(
+            "alpha1, alpha2 = "
+            f"{alpha1:.6g}, {alpha2:.6g} rad; "
+            f"{np.degrees(alpha1):.6g}, "
+            f"{np.degrees(alpha2):.6g} deg"
+        )
+        if min(alpha1, alpha2) < 0:
+            print("Warning: the equations have no solution with both angles non-negative.")
+
+        optical_system_excitation_spurious = System4f3D(alpha1, nmedium * scaling, nsample * scaling)
+        optical_system_detection_spurious = System4f3D(alpha2, nsample * scaling, nsample * scaling)
+        optical_system_excitation_spurious.psf_coordinates = optical_system_base.psf_coordinates
+        optical_system_detection_spurious.psf_coordinates = optical_system_base.psf_coordinates
+
+        super().__init__(optical_system_excitation_spurious, optical_system_detection_spurious)

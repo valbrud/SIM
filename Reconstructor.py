@@ -533,75 +533,165 @@ class ReconstructorFourierDomain2D4F(ReconstructorFourierDomain2D):
                          unitary=unitary
         )
 
-    def reconstruct(self, sim_images, numeric_noise = 1e-3):
+    def _shift_by_k(self, array_ft, r, steps):
+        """
+        Shift a Fourier-domain array by an integer number of illumination wavevectors K
+        of rotation r, so that
+
+            shifted(p) = array_ft(p - steps * K).
+
+        steps = +1 places the value from p - K at p (same direction as
+        self._compute_shifted_image_ft(..., r, (-2, 0)), which is used for object_minus_ft),
+        steps = +2 places the value from p - 2K at p.
+
+        NOTE: for a non-integer K (in pixels) this shift leaks part of every spectral component
+        over the whole spectrum. It must therefore never be applied to a band that is already
+        multiplied by its kernel: shift first, then multiply by a kernel evaluated at the target
+        frequency (the kernel is zero outside the band and removes the leakage there).
+        """
+        pattern = self.phase_modulation_patterns[r, (-2, 0)]
+        modulation = pattern.conjugate() ** steps if steps >= 0 else pattern ** (-steps)
+        return hpc_utils.wrapped_fftn(hpc_utils.wrapped_ifftn(array_ft) * modulation)
+
+    def reconstruct(self, sim_images, numeric_noise=1e-3, scheme='3x3'):
+        """
+        Reconstruct from [widefield, one structured image per rotation].
+
+        Notation, per rotation r, detection frequency p, band frequency q = p + K:
+            W(p) = g(p) f(p)                                   widefield image
+            S(p) = g(p) [a_m f(p-K) + a0 f(p) + a_p f(p+K)]    structured image
+            f~(x) = W(x) / g(x)                                widefield estimate ("object_zero")
+        Every band is weighted with its kernel = 1 / Var (cross-covariances neglected) and
+        the zero band W(q)/g(q) is always added with weight |g(q)|^2.
+
+        scheme
+            '3x3' : rows W(p-K), W(p), S(p). Exact inverse:
+                        f_hat(q) = [S(p)/g(p) - f~(p) - a_m f~(p-K)] / a_p
+                        Var      = [ 1/|g(p)|^2  +  1/|g(p)|^2  +  |a_m|^2/|g(p-K)|^2 ] / |a_p|^2
+                                    (S noise)     (f~(p) noise)   (f~(p-K) noise)
+            '4x3' : rows W(p-K), W(p), W(p+K), S(p). New with respect to '3x3' is the use of S(q)
+                    for the CENTRAL unknown f(q) (the '3x3' discards it, S - W cancels a0 f(q)).
+                    Per rotation a 'centre band' is added (independent of W(q), so W(q) is not
+                    counted twice):
+                        f_hat_c(q) = [S(q)/g(q) - a_m f~(q-K) - a_p f~(q+K)] / a0
+                        Var        = 1/|g(q)|^2 + |a_m|^2/|g(q-K)|^2 + |a_p|^2/|g(q+K)|^2
+                    The '3x3' plus/minus bands are kept as they are. At q = 0 the gain is the
+                    S57/S58 correction g(K)^2 / (2 a^2 + g(K)^2) per rotation.
+            '6x4' : '4x3' (centre bands) + improved plus/minus bands.
+                    Rows W(p-2K), W(p-K), W(p), W(p+K), S(p-K), S(p). The extra structured row
+                    S(p-K) measures f(p) through a strong OTF g(p-K). It is used by replacing the
+                    widefield estimates f~(p), f~(p-K) in the '3x3' band by the best first-pass
+                    estimates f^(1) = (sum of all bands)/(sum of all kernels) = R1 / D1:
+                        f_hat(q) = [S(p)/g(p) - f^(1)(p) - a_m f^(1)(p-K)] / a_p
+                        Var      = [ 1/|g(p)|^2 + 1/D1(p) + |a_m|^2/D1(p-K) ] / |a_p|^2
+                    Two passes: pass 1 = '3x3' (without centre bands, they reuse S(p-K)), pass 2 =
+                    improved bands. The pass-2 band is used on the same support as the '3x3' band
+                    (|g(q-K)|, |g(q-2K)| > numeric_noise). With D1 -> |g|^2 it reduces to '3x3'.
+        """
+        if scheme not in ('3x3', '4x3', '6x4'):
+            raise ValueError(f"scheme must be '3x3', '4x3' or '6x4', got {scheme!r}")
+
         widefield_image = sim_images[0]
         widefield_image_ft = hpc_utils.wrapped_fftn(widefield_image)
-        otf_zero = self.effective_kernels[(0, (0, 0))] 
+        otf_zero = self.effective_kernels[(0, (0, 0))]
         widefield_image_ft = np.where(otf_zero > numeric_noise, widefield_image_ft, 0)
-        print('widefield_image_ft', np.amax(np.abs(widefield_image_ft)))
         object_zero_ft = widefield_image_ft / (otf_zero + numeric_noise) * self.illumination.Mr * self.illumination.Mt
-        print('object_zero_ft', np.amax(np.abs(object_zero_ft)))
-        reconstructed_ft = np.copy(object_zero_ft) * otf_zero**2
         object_zero = hpc_utils.wrapped_ifftn(object_zero_ft)
-        for r in range(self.illumination.Mr):
-            object_minus_ft = self._compute_shifted_image_ft(object_zero, r, (-2, 0)) 
-            # print(np.amax(np.abs(object_minus_ft)))
-            sim_image = sim_images[r + 1]
-            sim_image_ft = hpc_utils.wrapped_fftn(sim_image)
+
+        widefield_raw_ft = hpc_utils.wrapped_fftn(widefield_image)
+
+        def widefield_estimate_at(r, steps, otf_shifted):
+            """f~(x - steps*K) at x, in object_zero units: shift W first, divide by g(x - steps*K) after."""
+            widefield_shifted_ft = self._shift_by_k(widefield_raw_ft, r, steps)
+            return (np.where(np.abs(otf_shifted) > numeric_noise, widefield_shifted_ft, 0)
+                    / (otf_shifted + numeric_noise) * self.illumination.Mr * self.illumination.Mt)
+
+        def band_quantities(r):
+            """Per-rotation arrays shared by both passes."""
+            sim_image_ft = hpc_utils.wrapped_fftn(sim_images[r + 1])
             sim_image_ft = np.where(np.abs(otf_zero) > numeric_noise, sim_image_ft, 0)
-            # plt.plot((sim_image_ft / (otf_zero + numeric_noise))[:, sim_image_ft.shape[1] // 2])
-            # plt.show()
-            otf_p = self.effective_kernels[(r, (2, 0))]
-            otf_m = self.effective_kernels[(r, (-2, 0))]
-            otf_pp = self.effective_kernels[(r, (4, 0))]
-            otf_mm = self.effective_kernels[(r, (-4, 0))]
-            # fig, ax = plt.subplots(1, 2)
-            # ax[0].imshow(np.log1p(10**8 * np.abs(otf_m)).T, cmap='gray', origin='lower')
-            # ax[0].set_title(f'OTF minus r={r}, m=(-2, 0)')
-            # ax[1].imshow(np.log1p(10**8 * np.abs(otf_mm)).T, cmap='gray', origin='lower')
-            # ax[1].set_title(f'OTF minus minus r={r}, m=(-4, 0)')
-            # plt.show()
-            otf_mm = self.effective_kernels[(r, (-4, 0))]
+            otf_m = self.effective_kernels[(r, (-2, 0))]     # g(x - K)
+            otf_mm = self.effective_kernels[(r, (-4, 0))]    # g(x - 2K)
             a0 = self.illumination.harmonics[(r, (0, 0))].amplitude
             a_m = self.illumination.harmonics[(r, (-2, 0))].amplitude
             a_p = self.illumination.harmonics[(r, (2, 0))].amplitude
             area_of_interest_mask = np.where((np.abs(otf_zero) > numeric_noise) & (np.abs(otf_m) > numeric_noise), 1, 0)
-            # fig, ax = plt.subplots(1, 2)
-            # ax[0].imshow(np.log1p(10**8 * np.abs(object_minus_ft.T)), cmap='gray', origin='lower')
-            # ax[0].set_title(f'Shifted widefield image r={r}, m=(-2, 0)')
-            # ax[1].imshow(area_of_interest_mask.T, cmap='gray', origin='lower', vmin=0, vmax=1)
-            # ax[1].set_title(f'Area of interest mask r={r}')
-            # plt.show()
+            return sim_image_ft, otf_m, otf_mm, a0, a_m, a_p, area_of_interest_mask
+
+        # ---------------- pass 1: '3x3' (original implementation) ----------------
+        zero_band_ft = np.copy(object_zero_ft) * otf_zero**2
+        reconstructed_ft = np.copy(zero_band_ft)
+        kernel_sum = np.abs(otf_zero)**2          # D1 = sum of all kernels (needed by '6x4')
+        mirror_bands, mirror_kernels = [], []    # per-rotation mirror (minus) bands, excluded again in pass 2
+        for r in range(self.illumination.Mr):
+            sim_image_ft, otf_m, otf_mm, a0, a_m, a_p, area_of_interest_mask = band_quantities(r)
+            object_minus_ft = self._compute_shifted_image_ft(object_zero, r, (-2, 0))
             structured_part = (sim_image_ft - widefield_image_ft)
-            print('sim_image', np.amax(np.abs(sim_image_ft / (otf_zero + numeric_noise))))
-            print('structured_part', np.amax(np.abs(structured_part / (otf_zero + numeric_noise))))
-            print('object_minus_ft rescaled', np.amax(np.abs(object_minus_ft * a_m)))
             object_plus_shifted_ft = (structured_part * area_of_interest_mask / (otf_zero + numeric_noise) - object_minus_ft * a_m * area_of_interest_mask) / a_p
-            # fig, ax = plt.subplots(1, 3)
-            # ax[0].imshow(np.log1p(10**8 * np.abs(structured_part.T)), cmap='gray', origin='lower')
-            # ax[0].set_title(f'Structured part r={r}')
-            # ax[1].imshow(np.log1p(10**8 * np.abs(object_plus_shifted_ft.T)), cmap='gray', origin='lower')
-            # ax[1].set_title(f'Object plus shifted before rescaling r={r}')
-            # ax[2].imshow(np.log1p(10**8 * np.abs(object_minus_ft.T)), cmap='gray', origin='lower')
-            # ax[2].set_title(f'Object minus shifted r={r}')
-            # plt.show()
             object_plus = hpc_utils.wrapped_ifftn(object_plus_shifted_ft)
-            # plt.imshow(np.log1p(10**8 * np.abs(object_plus_shifted_ft.T)), cmap='gray', origin='lower')
-            # plt.title(f'Object plus r={r}, m=(2, 0)')
-            # plt.show()
             object_plus_ft = self._compute_shifted_image_ft(object_plus, r, (-2, 0))
-            # object_plus_ft = np.where((np.abs(otf_minus) > numeric_noise) & (np.abs(otf_zero) < numeric_noise), object_plus_ft, 0)
-            kernel_plus =  np.abs(otf_mm)**2 * np.abs(otf_m)**2 *  np.abs(a_p / a0)**2 / (2 * np.abs(otf_mm)**2 + np.abs(otf_m)**2 * np.abs(a_m / a0)**2 + numeric_noise) 
-            # fig, ax = plt.subplots(1, 2)
-            # ax[0].imshow(np.log1p(10**8 * np.abs(kernel_plus)).T, cmap='gray', origin='lower')
-            # ax[0].set_title(f'Kernel plus r={r}, m=(2, 0)')
-            # ax[1].imshow(np.log1p(10**8 * np.abs(object_plus_ft)).T, cmap='gray', origin='lower')
-            # ax[1].set_title(f'Object plus r={r}, m=(2, 0)')
-            # plt.show()
+            kernel_plus = np.abs(otf_mm)**2 * np.abs(otf_m)**2 * np.abs(a_p / a0)**2 / (2 * np.abs(otf_mm)**2 + np.abs(otf_m)**2 * np.abs(a_m / a0)**2 + numeric_noise)
+            mirror_band = np.flip(object_plus_ft, axis=(0, 1)).conjugate() * np.flip(kernel_plus, axis=(0, 1)).conjugate()
             reconstructed_ft += object_plus_ft * kernel_plus
-            reconstructed_ft += np.flip(object_plus_ft, axis=(0, 1)).conjugate() * np.flip(kernel_plus, axis=(0, 1)).conjugate()  # Add the conjugate symmetric part
-            # plt.imshow(np.log1p(10**8 * np.abs(reconstructed_ft.T)), cmap='gray', origin='lower')
-            # plt.show()
+            reconstructed_ft += mirror_band  # Add the conjugate symmetric part
+            kernel_sum += kernel_plus + np.flip(kernel_plus, axis=(0, 1))
+            if scheme == '6x4':
+                mirror_bands.append(mirror_band)
+                mirror_kernels.append(np.flip(kernel_plus, axis=(0, 1)).real)
+
+        match scheme:
+            case '3x3' | '4x3':
+                pass   # plus/minus bands of '4x3' are the '3x3' ones
+
+            case '6x4':
+                # ---------------- pass 2: '6x4' ----------------
+                first_pass_ft = reconstructed_ft
+                reconstructed_ft = np.copy(zero_band_ft)
+                for r in range(self.illumination.Mr):
+                    sim_image_ft, otf_m, otf_mm, a0, a_m, a_p, area_of_interest_mask = band_quantities(r)
+                    # best first-pass estimate f^(1) = R1 / D1, WITHOUT this rotation's own mirror band:
+                    # that band is built from W(q)* and S(p)*, which this band (and the zero band at q)
+                    # already use -- keeping it would make the noise terms correlated.
+                    D1 = kernel_sum - mirror_kernels[r]
+                    f_first_pass_ft = np.where(D1 > numeric_noise**2, (first_pass_ft - mirror_bands[r]) / (D1 + numeric_noise**2), 0)
+                    # estimate of f(q) placed at p:  [S(p)/g(p) - f^(1)(p) - a_m f^(1)(p-K)] / a_p
+                    S_over_g = sim_image_ft * area_of_interest_mask / (otf_zero + numeric_noise)
+                    f1_at_p = f_first_pass_ft * area_of_interest_mask                                   # f^(1)(p)
+                    f1_at_p_minus_K = self._shift_by_k(f_first_pass_ft, r, +1) * area_of_interest_mask    # f^(1)(p-K)
+                    object_plus_shifted_ft = (S_over_g - f1_at_p / (self.illumination.Mr * self.illumination.Mt) - a_m * f1_at_p_minus_K) / a_p
+                    # move to q = p + K exactly as in pass 1, THEN apply a kernel evaluated at q
+                    object_plus = hpc_utils.wrapped_ifftn(object_plus_shifted_ft)
+                    object_plus_ft = self._compute_shifted_image_ft(object_plus, r, (-2, 0))
+                    # kernel at q:  |a_p|^2 / ( 1/|g(q-K)|^2 + 1/D1(q-K) + |a_m|^2/D1(q-2K) )
+                    w_S = np.abs(otf_m)**2                                                  # |g(q-K)|^2  (S noise)
+                    D1_at_q_minus_K = np.clip(self._shift_by_k(D1, r, +1).real, 0, None)   # D1(q-K)
+                    D1_at_q_minus_2K = np.clip(self._shift_by_k(D1, r, +2).real, 0, None)  # D1(q-2K)
+                    tiny = numeric_noise**2
+                    kernel_plus = np.abs(a_p / a0)**2 / (1 / (w_S + tiny) + 1 / (D1_at_q_minus_K + tiny) + np.abs(a_m / a0)**2 / (D1_at_q_minus_2K + tiny))
+                    # same support as the band estimate (mask at q, from exact shifted OTFs, no leakage)
+                    kernel_plus *= np.where((np.abs(otf_m) > numeric_noise) & (np.abs(otf_mm) > numeric_noise), 1, 0)
+                    reconstructed_ft += object_plus_ft * kernel_plus
+                    reconstructed_ft += np.flip(object_plus_ft, axis=(0, 1)).conjugate() * np.flip(kernel_plus, axis=(0, 1)).conjugate()
+
+        if scheme in ('4x3', '6x4'):
+            # ---------------- centre bands: S(q) used for the central unknown f(q) ----------------
+            for r in range(self.illumination.Mr):
+                sim_image_ft, otf_m, otf_mm, a0, a_m, a_p, _ = band_quantities(r)
+                otf_p = self.effective_kernels[(r, (2, 0))]                     # g(q + K)
+                centre_mask = np.where((np.abs(otf_zero) > numeric_noise) & (np.abs(otf_m) > numeric_noise)
+                                       & (np.abs(otf_p) > numeric_noise), 1, 0)
+                # f~(q -/+ K): shift W itself, THEN divide by the exactly shifted OTF. Shifting
+                # object_zero = W/(g + eps) instead would also shift its noise, amplified near the
+                # OTF cut-off, and a non-integer shift leaks that noise into all frequencies.
+                f_at_q_minus_K = widefield_estimate_at(r, +1, otf_m)            # f~(q - K)
+                f_at_q_plus_K = widefield_estimate_at(r, -1, otf_p)             # f~(q + K)
+                S_over_g = sim_image_ft / (otf_zero + numeric_noise)            # S(q) / g(q)
+                # S/g = f~(q)/(Mr Mt) + a_m f~(q-K) + a_p f~(q+K)  (same normalisation as W/g = f~/(Mr Mt))
+                object_centre_ft = centre_mask * (S_over_g - a_m * f_at_q_minus_K - a_p * f_at_q_plus_K) * self.illumination.Mr * self.illumination.Mt
+                w_0, w_m1, w_p1 = np.abs(otf_zero)**2, np.abs(otf_m)**2, np.abs(otf_p)**2
+                kernel_centre = centre_mask * w_0 * w_m1 * w_p1 / (w_m1 * w_p1 + np.abs(a_m / a0)**2 * w_0 * w_p1
+                                                                  + np.abs(a_p / a0)**2 * w_0 * w_m1 + numeric_noise**2)
+                reconstructed_ft += object_centre_ft * kernel_centre    # Hermitian by itself, no mirror term
 
         if self.return_ft:
             return reconstructed_ft * self.illumination.Mr * self.illumination.Mt
@@ -885,4 +975,3 @@ class ReconstructorSpatialDomain3DSliced(ReconstructorSpatialDomain):
                 reconstructed_image[:, :, zi] = result
 
         return reconstructed_image
-        

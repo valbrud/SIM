@@ -12,11 +12,88 @@ import utils
 import hpc_utils
 import unittest
 import sys
+import tempfile
+from unittest.mock import patch
 from OpticalSystems import System4f3D
 from config.BFPConfigurations import BFPConfiguration
 from SSNRCalculator import SSNRWidefield2D
 
 configurations = BFPConfiguration()
+
+
+class TestSaveAxes3d(unittest.TestCase):
+    def test_video_is_cropped_and_figure_is_restored(self):
+        import imageio_ffmpeg
+
+        fig = plt.figure(figsize=(8, 8), dpi=100)
+        self.addCleanup(plt.close, fig)
+        ax = fig.add_axes([0.35, 0.35, 0.3, 0.3])
+        ax.set_axis_off()
+        volume = np.stack((np.zeros((20, 20)), np.ones((20, 20))), axis=2)
+        slider = utils.wrap_axes3d(ax, [volume], vmin=0, vmax=1, cmap='gray')
+        slider.set_val(1)
+        original_size = fig.get_size_inches().copy()
+
+        with tempfile.TemporaryDirectory() as directory:
+            filename = os.path.join(directory, 'cropped.mp4')
+            utils.save_axes3d(ax, filename, dpi=101)
+            reader = imageio_ffmpeg.read_frames(filename)
+            try:
+                metadata = next(reader)
+                frames = list(reader)
+            finally:
+                reader.close()
+
+        width, height = metadata['size']
+        self.assertLess(width, 400)
+        self.assertLess(height, 400)
+        self.assertEqual(width % 2, 0)
+        self.assertEqual(height % 2, 0)
+        self.assertEqual(len(frames), 2)
+        self.assertLess(np.mean(np.frombuffer(frames[0], dtype=np.uint8)),
+                        np.mean(np.frombuffer(frames[1], dtype=np.uint8)))
+        np.testing.assert_array_equal(ax.images[0].get_array(), volume[:, :, 1])
+        np.testing.assert_array_equal(fig.get_size_inches(), original_size)
+        self.assertTrue(slider.ax.get_visible())
+
+    def test_crop_includes_figure_text_outside_original_canvas(self):
+        import imageio_ffmpeg
+
+        fig, ax = plt.subplots(figsize=(4, 4))
+        self.addCleanup(plt.close, fig)
+        ax.set_axis_off()
+        fig.text(1.05, 0.5, 'Outside label', color='red', fontsize=18)
+        volume = np.zeros((10, 10, 2))
+        slider = utils.wrap_axes3d(ax, [volume], cmap='gray')
+
+        with tempfile.TemporaryDirectory() as directory:
+            filename = os.path.join(directory, 'label.mp4')
+            utils.save_axes3d(ax, filename)
+            reader = imageio_ffmpeg.read_frames(filename)
+            try:
+                metadata = next(reader)
+                frame = np.frombuffer(next(reader), dtype=np.uint8)
+            finally:
+                reader.close()
+
+        pixels = frame.reshape(metadata['size'][1], metadata['size'][0], 3)
+        red_text = (pixels[:, :, 0] > 150) & (pixels[:, :, 1] < 100) & (pixels[:, :, 2] < 100)
+        self.assertGreater(red_text.sum(), 10)
+        self.assertTrue(slider.ax.get_visible())
+
+    def test_figure_is_restored_when_writer_setup_fails(self):
+        fig, ax = plt.subplots()
+        self.addCleanup(plt.close, fig)
+        volume = np.zeros((5, 5, 2))
+        slider = utils.wrap_axes3d(ax, [volume])
+
+        with patch('imageio_ffmpeg.get_ffmpeg_exe', side_effect=RuntimeError('ffmpeg failed')):
+            with self.assertRaisesRegex(RuntimeError, 'ffmpeg failed'):
+                utils.save_axes3d(ax)
+        self.assertTrue(slider.ax.get_visible())
+        np.testing.assert_array_equal(ax.images[0].get_array(), volume[:, :, 0])
+
+
 class TestRingAveraging(unittest.TestCase):
     def test_averaging_over_uniform(self):
         array = np.ones((100, 100))

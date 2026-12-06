@@ -13,10 +13,9 @@ import hpc_utils, utils
 from Illumination import IlluminationPlaneWaves2D
 from OpticalSystems import System4f2D, System4f3D
 from PatternEstimation.ModulationEstimator import (
-    ModulationLeastSquaresEstimator,
+    ModulationEstimatorLeastSquares,
     ModulationPeakHeightRatioEstimator,
-    ModulationRatiosInversionEstimator,
-    ModulationEstimatorNoiseVariance,
+    ModulationEstimatorInversionSymmetry,
 )
 from PatternEstimation.PatternEstimator import IlluminationPatternEstimator2D, IlluminationPatternEstimator3D
 from PatternEstimation.PhasesEstimator import (
@@ -24,6 +23,7 @@ from PatternEstimation.PhasesEstimator import (
     PhasesCrossCorrelationEstimator,
     PhasesPeakValueEstimator,
     PhasesSidePeakSuppressionEstimator,
+    PhasesWeakObjectRegressionEstimator,
 )
 from SIMulator import SIMulator2D, SIMulator3D
 from config.SIM_N100_NA15 import alpha, dx, dz, configurations, nmedium, theta
@@ -43,18 +43,18 @@ PHASE_ESTIMATOR_CLASSES = {
     'autocorrelation': PhasesAutocorrelationEstimator,
     'cross_correlation': PhasesCrossCorrelationEstimator,
     'peak_phases': PhasesPeakValueEstimator,
-    'side_peak_suppression': PhasesSidePeakSuppressionEstimator,
+    # 'side_peak_suppression': PhasesSidePeakSuppressionEstimator,
+    'weak_object': PhasesWeakObjectRegressionEstimator,
 }
 
 MODULATION_ESTIMATOR_CLASSES = {
-    'least_squares': ModulationLeastSquaresEstimator,
+    'least_squares': ModulationEstimatorLeastSquares,
     'peak_height_ratio': ModulationPeakHeightRatioEstimator,
-    'ratios_inversion': ModulationRatiosInversionEstimator,
-    'noise_variance': ModulationEstimatorNoiseVariance,
+    'ratios_inversion': ModulationEstimatorInversionSymmetry,
 }
 
 theta2d = 2. * np.pi / 5
-theta3d = 2.1 * np.pi / 5
+theta3d = 1.1 * np.pi / 5
 
 def build_experimental_illumination_2d():
     illum3d = configurations.get_2_oblique_s_waves_and_s_normal(
@@ -85,8 +85,8 @@ def build_theoretical_illumination_2d():
 def build_experimental_illumination_3d():
     illumination = configurations.get_2_oblique_s_waves_and_s_normal(
         theta3d,
-        0.3,
-        0.5,
+        1,
+        1,
         Mr=3,
         angles=(-20 / 180 * np.pi, 40 / 180 * np.pi, 100 / 180 * np.pi),
     )
@@ -97,8 +97,8 @@ def build_experimental_illumination_3d():
 def build_theoretical_illumination_3d():
     illumination = configurations.get_2_oblique_s_waves_and_s_normal(
         theta3d,
-        0.3,
-        0.5,
+        1,
+        1,
         Mr=3,
         angles=(-20 / 180 * np.pi, 40 / 180 * np.pi, 100 / 180 * np.pi),
     )
@@ -249,8 +249,8 @@ class PatternEstimator2DFixture(PatternEstimatorAssertionsMixin):
         # cls.sample = np.zeros((N, N)) + 10**4
         # cls.sample[N // 2, N // 2 - 12:N // 2 + 13] = 10**8
         # cls.sample[N // 2 - 12:N // 2 + 13, N // 2] = 10**8
-        plt.imshow(cls.sample, cmap='gray')
-        plt.show()
+        # plt.imshow(cls.sample, cmap='gray')
+        # plt.show()
         cls.raw_stack = cls.simulator.generate_noiseless_sim_images(cls.sample)
         # cls.raw_stack += 1000
         cls.raw_stack = cls.simulator.add_noise(cls.raw_stack)
@@ -264,7 +264,7 @@ class PatternEstimator3DFixture(PatternEstimatorAssertionsMixin):
     @classmethod
     def setUpClass(cls):
         np.random.seed(1234)
-        N = (65, 65, 31)
+        N = (101, 101, 31)
         max_r = N[0] // 2 * dx
         max_z = N[2] // 2 * dz
         psf_size = 2 * np.array((max_r, max_r, max_z))
@@ -286,12 +286,14 @@ class PatternEstimator3DFixture(PatternEstimatorAssertionsMixin):
         cls.theoretical_illumination.phase_matrix = copy.deepcopy(cls.experimental_illumination.phase_matrix)
         cls.simulator = SIMulator3D(cls.experimental_illumination, cls.optical_system)
 
-        cls.sample = np.zeros(N) + 10**1
-        cls.spatial_shape = cls.sample.shape
-        cls.sample[N[0] // 2, :, N[2] // 2] = 10**3
-        cls.sample[:, N[1] // 2, N[2] // 2] = 10**3
-        cls.sample[N[0] // 2, N[1] // 2, :] = 10**3
-        cls.sample[N[0] // 2 - 3:N[0] // 2 + 4, N[1] // 2 - 3:N[1] // 2 + 4, N[2] // 2] = 10**2
+        
+        # cls.sample = np.zeros(N) + 10**2
+        # cls.spatial_shape = cls.sample.shape
+        # cls.sample[N[0] // 2, :, N[2] // 2] = 10**5
+        # cls.sample[:, N[1] // 2, N[2] // 2] = 10**5
+        # cls.sample[N[0] // 2, N[1] // 2, 20:-20] = 10**5
+        # cls.sample[N[0] // 2 - 3:N[0] // 2 + 4, N[1] // 2 - 3:N[1] // 2 + 4, N[2] // 2] = 10**5
+        cls.sample = generate
         print('photon count', np.mean(cls.sample))
         cls.raw_stack = cls.simulator.generate_noiseless_sim_images(cls.sample)
         cls.raw_stack *= make_mask_cosine_edge2d(cls.sample.shape[:2], 50)[None, None, :, :, None]
@@ -336,7 +338,8 @@ class TestPatternEstimator2DMethods(PatternEstimator2DFixture, unittest.TestCase
                             #  'peak_phases',
                               'autocorrelation',
                               #'cross_correlation', 
-                             'side_peak_suppression'
+                            #  'side_peak_suppression',
+                             'weak_object'
                              ]:
             print("PHASE ESTIMATION METHOD:", phase_method)
             # self.print_expected_plot('phase offsets only')
@@ -367,7 +370,6 @@ class TestPatternEstimator2DMethods(PatternEstimator2DFixture, unittest.TestCase
             'peak_height_ratio',
             # 'least_squares', 
               'ratios_inversion',
-                # 'noise_variance'
                 ]:
             print("MODULATION ESTIMATION METHOD:", modulation_method)
             self.print_expected_plot('modulation amplitudes only')
@@ -504,7 +506,12 @@ class TestPatternEstimator3DMethods(PatternEstimator3DFixture, unittest.TestCase
                 self.assert_illumination_valid(illumination_estimated, self.theoretical_illumination)
 
     def test_phase_estimation_methods(self):
-        for phase_method in ['default', 'peak_phases', 'autocorrelation', 'cross_correlation', 'side_peak_suppression']:
+        for phase_method in ['default',
+                             'peak_phases',
+                             'autocorrelation',
+                             'cross_correlation',
+                             # 'side_peak_suppression', 
+                             'weak_object']:
             print("3D phase estimation method:", phase_method)
             self.print_expected_plot('3D phase offsets only')
             with self.subTest(phase_method=phase_method):
@@ -680,35 +687,6 @@ class TestDirectModulationEstimators2D(PatternEstimator2DFixture, unittest.TestC
                 )
                 modulations = estimator.estimate_modulations(stack=self.raw_stack)
                 self.assert_modulations_valid(modulations)
-
-    def test_noise_variance_modulation_estimator(self):
-        estimator = ModulationEstimatorNoiseVariance(
-            copy.deepcopy(self.experimental_illumination),
-            self.optical_system,
-            debug_info_level=0,
-        )
-        stack = np.zeros((1, 1, 9, 10))
-        zero_order_key = (0, (0, 0))
-        noise_order_key = (0, (1, 0))
-        zero_order = np.full((9, 10), 4.0)
-        noise_order = np.arange(90, dtype=np.float64).reshape(9, 10) + 1j
-        expected_variance = np.sum(np.abs(noise_order[1:-1, 2:-2]) ** 2) / noise_order.size / 4.0
-        orders = {
-            zero_order_key: zero_order,
-            noise_order_key: noise_order.copy(),
-        }
-
-        with redirect_stdout(StringIO()):
-            modulations = estimator.estimate_modulations(
-                stack=stack,
-                spatial_frequency_orders=orders,
-                edge_lat=1,
-                edge_ax=2,
-            )
-
-        self.assertEqual(modulations[zero_order_key], 1.0)
-        self.assertAlmostEqual(modulations[noise_order_key], expected_variance)
-
 
 class TestDirectModulationEstimators3D(PatternEstimator3DFixture, unittest.TestCase):
     def test_every_modulation_estimator_class(self):

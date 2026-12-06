@@ -16,7 +16,7 @@ from config.BFPConfigurations import BFPConfiguration
 from Illumination import IlluminationPlaneWaves2D
 from OpticalSystems import System4f2D
 import utils
-from SSNRCalculator import SSNRSIM2D, SSNRSIM2D6F
+from SSNRCalculator import SSNRSIM2D, SSNRSIMGLS2D, SSNRSIM2D6F
 import copy
 
 from SIMulator import SIMulator2D
@@ -27,22 +27,24 @@ from WienerFiltering import filter_true_wiener_sim, filter_self_consistent_wiene
 import hpc_utils
 import Apodization
 import resolution_measures
-
+from windowing import make_mask_cosine_edge2d
 from PIL import Image
 
-plt.rcParams['font.size'] = 30         # Sets default font size
-plt.rcParams['axes.titlesize'] = 30     # Title of the axes
-plt.rcParams['axes.labelsize'] = 30     # Labels on x and y axes
-plt.rcParams['xtick.labelsize'] = 25    # Font size for x-tick labels
-plt.rcParams['ytick.labelsize'] = 25    # Font size for y-tick labels
-plt.rcParams['legend.fontsize'] = 25    # Font size for legend
+plt.rcParams['font.size'] = 50
+plt.rcParams['axes.titlesize'] = 50
+plt.rcParams['axes.labelsize'] = 50
+plt.rcParams['xtick.labelsize'] = 50
+plt.rcParams['ytick.labelsize'] = 50
+plt.rcParams['legend.fontsize'] = 27
+plt.rcParams['axes.linewidth'] = 2.0
+plt.rcParams['lines.linewidth'] = 2.0
 
 configurations = BFPConfiguration(refraction_index=1.5)
 
 alpha = 2 * np.pi / 5
 NA = 1.5 * np.sin(alpha)
-N = 1001
-dx = 1 / (8 * NA)
+N = 617
+dx = 1 / (8 * NA) 
 dy = dx
 max_r = N//2 * dx
 x = np.linspace(-max_r, max_r, N)
@@ -54,7 +56,7 @@ fr = fx[N//2:] / (2 * NA)
 
 psf_size = 2 * np.array((max_r, max_r))
 
-k = 0.66
+k = 0.65
 optical_system = System4f2D(alpha=alpha, refractive_index=1.5, vectorial=True)
 optical_system.compute_psf_and_otf((psf_size, N))
 illumination_3waves3d = configurations.get_2_oblique_s_waves_and_s_normal(
@@ -97,12 +99,18 @@ scalebar = ScaleBar(
     color='white',
     box_alpha=0,       
     label_loc='top',
-    font_properties={'size': 25}
+    font_properties={'size': 30}
     )
 
-# image = ShapesGenerator.generate_random_lines(psf_size, N, 0.1, 300, 2*10**4, generate_default=True)
-# np.save(current_dir + f"/Figures/simulations/line_object.npy", image)
-image_n1 = np.load(current_dir + f"/Figures/simulations/line_object.npy") 
+# image_n1 = ShapesGenerator.generate_random_lines(psf_size, N, 0.1, 300, 2*10**4, generate_default=True)
+# np.save(current_dir + f"/Figures/simulations/line_object.npy", image_n1)
+mask = make_mask_cosine_edge2d((N, N), 50)
+image_n1 = Image.open('resolution_templates/1951usaf_test_target.jpg').convert('L')
+image_n1 = np.array(image_n1, dtype=np.float32)[50:50+N, :N]
+image_n1 -= image_n1.min()
+image_n1 /= image_n1.max()
+image_n1 *= 10**4 
+image_n1 *= mask
 # image = np.array(Image.open(project_root + f"/resolution_templates/1951usaf_test_target.jpg").convert('L'), dtype=np.float32) 
 # image -= np.min(image)
 # image /= np.max(image)
@@ -171,57 +179,75 @@ reconstructed_reduced_ft2 = reconstructor_reduced.reconstruct(noisy_images_reduc
 # ax[1].imshow(apodized_reduced.real)
 # ax[1].set_title('Filtered Reduced FT1')
 # plt.show()
-_, frc_conventional = resolution_measures.frc(reconstructed_conventional_ft1, reconstructed_conventional_ft2, is_fourier=True, num_bins=N//2 +1)
-_, frc_reduced = resolution_measures.frc(reconstructed_reduced_ft1, reconstructed_reduced_ft2, is_fourier=True, num_bins=N//2 + 1)
-fig, ax = plt.subplots( figsize=(10, 8))
-ax.plot(fr, frc_conventional, label = 'Conventional FT1')
-ax.plot(fr, frc_reduced, label = 'Reduced FT1')
+
+def ssnr_from_frc(frc):
+    """
+    SSNR of ONE reconstruction from the FRC between two independent reconstructions:
+        FRC = SSNR / (1 + SSNR)  <=>  SSNR = FRC / (1 - FRC),  1 + SSNR = 1 / (1 - FRC).
+    Negative FRC values (pure noise) are clipped to 0.
+    """
+    frc = np.clip(np.real(frc), 0, 1 - 1e-12)
+    return frc / (1 - frc)
+
+
+
+apodization = Apodization.AutocorrelationApodizationSIM2D(optical_system, illumination)
+filtered_reduced_ft1, _, _ = filter_true_wiener_sim(reconstructed_reduced_ft1, noise_estimator_reduced)
+filtered_reduced_ft2, _, _ = filter_true_wiener_sim(reconstructed_reduced_ft2, noise_estimator_reduced)
+filtered_conventional_ft1, _, _ = filter_true_wiener_sim(reconstructed_conventional_ft1, noise_estimator)
+filtered_conventional_ft2, _, _ = filter_true_wiener_sim(reconstructed_conventional_ft2, noise_estimator)
+image_reduced = hpc_utils.wrapped_ifftn(filtered_reduced_ft1 * apodization.ideal_otf).real
+
+_, frc_conventional = resolution_measures.frc(filtered_conventional_ft1 * apodization.ideal_otf, filtered_conventional_ft2 * apodization.ideal_otf, is_fourier=True, num_bins=N//2 +1)
+_, frc_reduced = resolution_measures.frc(filtered_reduced_ft1 * apodization.ideal_otf, filtered_reduced_ft2 * apodization.ideal_otf, is_fourier=True, num_bins=N//2 + 1)
+
+ssnr_numerical_conventional = ssnr_from_frc(frc_conventional)
+ssnr_numerical_reduced = ssnr_from_frc(frc_reduced)
+
+
+CROPx = slice(N//2-5, N//2 + 115)
+CROPy = slice(N//2 - 30, N//2 + 90)
+
+fig, axes = plt.subplots(1, 3, figsize=(30, 10))
+
+# 1) numerical SSNR: 9F (unitary) vs 6F
+ax = axes[0]
+ax.plot(fr, 1 + ssnr_numerical_conventional, color='black', label='9F')
+ax.plot(fr, 1 + ssnr_numerical_reduced, color='red', label='6F')
+ax.set_yscale('log')
+ax.set_xlim(0, 1 + k)
+ax.set_ylim(bottom=1, top=10**6)
+ax.set_xlabel('$f_r [2NA/\\lambda]$')
+ax.set_ylabel('1 + SSNR')
 ax.legend()
+
+ax = axes[1]
+ssnr_ratio = ssnr_conventional / ssnr_reduced
+ax.plot(fr, ssnr_ratio, color='black', label='6F theory')
+ax.plot(fr, ssnr_numerical_conventional / np.maximum(ssnr_numerical_reduced, 1e-12),
+        color='red', label='6F numerics')
+ax.set_xlim(0, (1 + k) * 0.95)
+ax.set_ylim(bottom=0, top=np.amax(ssnr_ratio[:-150]) / 0.8)
+ax.set_xlabel('$f_r [2NA/\\lambda]$')
+ax.set_ylabel(r'$SSNR_{9F}/SSNR_{6F}$')
+ax.legend()
+
+# 3) 6F reconstruction
+ax = axes[2]
+ax.imshow(image_reduced[CROPx, CROPy], cmap='inferno',
+          vmin=np.min(image_reduced[CROPx, CROPy]), vmax=np.max(image_reduced[CROPx, CROPy]))
+ax.set_anchor('W')
+ax.set_axis_off()
+ax.add_artist(scalebar)
+
+for ax in axes[:2]:
+    ax.set_xticks([0.0, 0.5, 1.0, 1.5], ['0.0', '0.5', '1.0', '1.5'])
+    ax.set_box_aspect(1)
+    ax.set_anchor('E')
+
+for ax, title in zip(axes, 'abc'):
+    ax.set_title(title)
+
+fig.tight_layout(w_pad=0.5)
+fig.savefig(current_dir + f"/Figures/simulations/ssnr_6f_overview.png", dpi=300, bbox_inches='tight', pad_inches=0.05)
 plt.show()
-
-fig1, ax1 = plt.subplots(figsize=(9, 8))
-ax1.set_yscale('log')
-ax1.plot(fr, 1 + (1/(1 - frc_conventional)), color='black', label='9F')
-ax1.set_xlabel('$f_r [2NA/\\lambda]$')
-ax1.set_ylabel('1 + SSNR')
-ax1.plot(fr, 1 + (1/(1 - frc_reduced)), color='green', label='6F')
-ax1.set_xlim(max(2*k - 1, 0), 1 + k)
-ax1.set_ylim(bottom=1, top = 2* 10**4)
-ax1.legend()
-fig1.savefig(current_dir + f"/Figures/simulations/ssnr_6f.png", bbox_inches='tight', pad_inches=0.05)
-
-fig2, ax2 = plt.subplots(figsize=(9, 8))
-ax2.plot(fr, (1 - frc_reduced) / (1 - frc_conventional), color='green', label='numerical')
-ax2.plot(fr, ssnr_conventional / ssnr_reduced, color='black', label='theory')
-ax2.legend()
-ax2.set_xlabel('$f_r [2NA/\\lambda]$')
-ax2.set_ylabel('SSNR ratio')
-ax2.set_xlim(max(2*k-1, 0), 1 + k)
-ax2.set_ylim(bottom=0, top = 6)
-# ax[1].set_xlim(max(2*k-1, 0), 1 + k)
-# ax[1].set_ylim(0, 100)
-plt.show()
-fig2.savefig(current_dir + f"/Figures/simulations/ssnr_ratios_6f.png", bbox_inches='tight', pad_inches=0.05)
-# apodization = Apodization.AutocorrelationApodizationSIM2D(optical_system, illumination)
-# apodized_perfect_ft = filtered_perfect_ft * apodization.ideal_otf
-# apodized_imperfect_ft = filtered_imperfect_ft * apodization.ideal_otf
-
-# apodized_perfect = hpc_utils.wrapped_ifftn(apodized_perfect_ft).real
-# apodized_imperfect = hpc_utils.wrapped_ifftn(apodized_imperfect_ft).real
-
-
-# fig, axes = plt.subplots(1, 2)
-# axes[0].imshow(apodized_perfect)
-# axes[1].imshow(apodized_imperfect)
-# plt.show()
-
-# fig, ax = plt.subplots(figsize=(10, 8))
-# ax.plot(fr, ssnr_imperfect_measured[N//2, N//2:]/ssnr_perfect_measured[N//2, N//2:], label='measured')
-# ax.plot(fr, ssnr_imperfect/ssnr_perfect, label='theory')
-# ax.legend()
-# ax.set_xlim(0, 1.5)
-# ax.set_ylim(0.4, 0.8)
-# ax.set_xlabel('$f_r [LCF]$')
-# ax.set_ylabel(r"$\langle SSNR_{n-u} \rangle /\langle SSNR_{u} \rangle$")
-# plt.show()
-# # fig.savefig(current_dir + f"/Figures/simulations/ssnr_ratios_square.png", bbox_inches='tight', pad_inches=0.01)

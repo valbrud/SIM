@@ -19,6 +19,7 @@ Functions:
     expand_kernel - Zero-pad a kernel to match a target array shape.
     imshow3D - Interactive matplotlib viewer for 3D arrays with a slice slider.
     wrap_axes3d - Retrofit existing subplots with a shared 3D-slice slider.
+    save_axes3d - Save wrapped 3D subplots as an MP4 animation.
     upsample - Upsample an image by zero-padding its Fourier transform.
     low_pass_adaptive_watershed_filter - Filter noise tail of a monotonically decaying 1D signal.
     comparative_watershed_filter - Zero the tail of a signal where it drops below a reference.
@@ -840,6 +841,10 @@ def wrap_axes3d(axes, arrays, mode=None, scaling=1, axis='z', **imshow_kwargs):
     slider_ax = fig.add_axes([0.2, 0.03, 0.65, 0.03])
     slider = Slider(slider_ax, axis, 0, n_slices - 1, valinit=0, valstep=1)
 
+    for arr, im in zip(arrays, im_objects):
+        if im is not None:
+            im._wrap_axes3d_data = (arr, transform, scaling, slider_ax)
+
     def _update(val):
         idx = int(slider.val)
         for ax, arr, im in zip(flat_axes, arrays, im_objects):
@@ -850,6 +855,108 @@ def wrap_axes3d(axes, arrays, mode=None, scaling=1, axis='z', **imshow_kwargs):
 
     slider.on_changed(_update)
     return slider
+
+
+def save_axes3d(axes, filename='animation.mp4', axis='z', fps=10, dpi=None):
+    """
+    Save the figure containing subplots previously prepared with wrap_axes3d.
+
+    The figure's existing labels, scales, colorbars and subplot layout are
+    preserved. The video is cropped to the figure's visible contents using a
+    fixed bounding box. The slider is hidden and restored afterwards.
+    All animated volumes must have the same number of slices along ``axis``.
+    Uses the FFmpeg executable supplied by the imageio-ffmpeg package.
+
+    Parameters
+    ----------
+    axes : matplotlib.axes.Axes or array-like of Axes
+        The axes passed to wrap_axes3d; static subplots may also be included.
+    filename : str or path-like
+        Destination MP4 file.
+    axis : {'x', 'y', 'z'}
+        Axis along which to scan the volumes.
+    fps : float
+        Frames per second.
+    dpi : float or None
+        Output resolution; None uses the figure's DPI.
+    """
+    import imageio_ffmpeg
+    import matplotlib
+    from matplotlib.animation import FFMpegWriter
+    from matplotlib.transforms import Bbox
+
+    axis_map = {'x': 0, 'y': 1, 'z': 2}
+    if axis not in axis_map:
+        raise ValueError(f"axis must be one of {list(axis_map)}, got {axis!r}")
+    if fps <= 0:
+        raise ValueError("fps must be positive.")
+
+    axes_arr = np.asarray(axes)
+    flat_axes = axes_arr.flatten().tolist() if axes_arr.ndim > 0 else [axes]
+    if not flat_axes:
+        raise ValueError("At least one axes is required.")
+    fig = flat_axes[0].get_figure()
+    if any(ax.get_figure() is not fig for ax in flat_axes):
+        raise ValueError("All axes must belong to the same figure.")
+
+    images = []
+    for ax in flat_axes:
+        for im in ax.get_images():
+            data = getattr(im, '_wrap_axes3d_data', None)
+            if data is not None:
+                images.append((im, *data))
+    if not images:
+        raise ValueError("No 3D volumes found; call wrap_axes3d on the axes first.")
+
+    ax_idx = axis_map[axis]
+    n_slices = images[0][1].shape[ax_idx]
+    if n_slices == 0 or any(arr.shape[ax_idx] != n_slices for _, arr, _, _, _ in images):
+        raise ValueError("All volumes must have the same nonzero number of slices.")
+
+    original_data = [(im, im.get_array()) for im, _, _, _, _ in images]
+    slider_axes = {slider_ax for _, _, _, _, slider_ax in images}
+    slider_visibility = {slider_ax: slider_ax.get_visible() for slider_ax in slider_axes}
+    try:
+        for slider_ax in slider_axes:
+            slider_ax.set_visible(False)
+
+        fig.canvas.draw()
+        output_dpi = fig.dpi if dpi is None else dpi
+        bbox = fig.get_tightbbox(fig.canvas.get_renderer()).padded(
+            matplotlib.rcParams['savefig.pad_inches']
+        )
+        width, height = (2 * np.ceil(np.array(bbox.size) * output_dpi / 2)).astype(int)
+        # Avoid floating-point rounding reducing a saved dimension by one pixel.
+        bbox = Bbox.from_bounds(bbox.x0, bbox.y0,
+                                (width + 0.001) / output_dpi,
+                                (height + 0.001) / output_dpi)
+
+        class CroppedFFMpegWriter(FFMpegWriter):
+            @property
+            def frame_size(self):
+                return width, height
+
+            def _adjust_frame_size(self):
+                return self.fig.get_size_inches()
+
+            def grab_frame(self, **savefig_kwargs):
+                self.fig.savefig(self._proc.stdin, format=self.frame_format,
+                                 dpi=self.dpi, bbox_inches=bbox, **savefig_kwargs)
+
+        with matplotlib.rc_context({'animation.ffmpeg_path': imageio_ffmpeg.get_ffmpeg_exe()}):
+            writer = CroppedFFMpegWriter(fps=fps)
+            with writer.saving(fig, filename, dpi=output_dpi):
+                for idx in range(n_slices):
+                    for im, arr, transform, scaling, _ in images:
+                        im.set_data(transform(scaling * np.take(arr, idx, axis=ax_idx)))
+                    writer.grab_frame()
+    finally:
+        for im, data in original_data:
+            im.set_data(data)
+        for slider_ax, visible in slider_visibility.items():
+            slider_ax.set_visible(visible)
+        fig.canvas.draw_idle()
+
 
 def upsample(image, factor: int = 2, add_shot_noize: bool = False, naxes: int = 2) -> np.ndarray:
     """

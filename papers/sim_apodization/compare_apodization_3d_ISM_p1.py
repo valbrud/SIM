@@ -13,7 +13,7 @@ from config.BFPConfigurations import BFPConfiguration
 from Illumination import IlluminationPlaneWaves2D
 from OpticalSystems import System4f2D, System4f3D
 from Apodization import TriangularApodizationSIM3D, AutocorrelationApodizationSIM3D
-from Apodization import AutocorrelationApodizationWidefield, AutocorrelationApodizationISM
+from Apodization import AutocorrelationApodizationWidefield, AutocorrelationApodizationISMpSIM3D
 import hpc_utils, utils
 from matplotlib_scalebar.scalebar import ScaleBar
 import copy 
@@ -25,11 +25,15 @@ plt.rcParams['xtick.labelsize'] = 30    # Font size for x-tick labels
 plt.rcParams['ytick.labelsize'] = 30    # Font size for y-tick labels
 plt.rcParams['legend.fontsize'] = 20    # Font size for legend
 
-configurations = BFPConfiguration(refraction_index=1.5)
-
-alpha = 2 * np.pi / 5
-theta = 0.9 * alpha
-NA = 1.5 * np.sin(alpha)
+configurations = BFPConfiguration(refraction_index=1.518)
+wavelength = 509
+alpha = 68.93 / 180 * np.pi
+# alpha = 2 * np.pi / 5
+theta = np.arcsin(0.65 * np.sin(alpha))
+nmedium= 1.518
+nsample = 1.518
+    
+NA = nmedium * np.sin(alpha)
 dx = 1 / (24 * NA)
 dz= dx
 # dz = 1 / (4 * 1.5 * (1 - np.cos(alpha)))
@@ -39,37 +43,76 @@ Nz = 301
 max_r = Nl // 2 * dx
 max_z = Nz // 2 * dz
 x = np.linspace(-max_r, max_r, Nl)
-airy_l = x * 2 * NA / 1.22 
+
 z = np.linspace(-max_z, max_z, Nz)
+axis_l = x *wavelength
+axis_z = z *wavelength
+airy_l = x * 2 * NA / 1.22 
 airy_z = z * 2 * NA / 1.22
 fx = np.linspace(-1 / (2 * dy), 1 / (2 * dy), Nl)
 fz = np.linspace(-1 / (2 * dz), 1 / (2 * dz), Nz)
 fr = fx[Nl//2:]/(2 * NA)
 
+# angle1 = 82 * np.pi / 180 
+# angle2 = 54 * np.pi / 180
 
-optical_system = System4f3D(alpha=alpha, refractive_index_medium=1.5, refractive_index_sample=1.5, high_NA=True, vectorial=True)
+optical_system = System4f3D(alpha=alpha, refractive_index_medium=nmedium, refractive_index_sample=nsample, high_NA=True, vectorial=True)
 optical_system.compute_psf_and_otf(((2 * max_r, 2 * max_r, 2* max_z), (Nl, Nl, Nz)))
-optical_system_quasi = System4f3D(alpha=np.pi/2, refractive_index_medium=1.5, refractive_index_sample=1.5, high_NA=True, vectorial=True)
-optical_system_quasi.compute_psf_and_otf(((2 * max_r, 2 * max_r, 2* max_z), (Nl, Nl, Nz)))
+# optical_system1 = System4f3D(alpha=angle1, refractive_index_medium=1.5, refractive_index_sample=1.5, high_NA=True, vectorial=True)
+# optical_system1.compute_psf_and_otf(((2 * max_r, 2 * max_r, 2* max_z), (Nl, Nl, Nz)))
+# optical_system2 = System4f3D(alpha=angle2, refractive_index_medium=1.5, refractive_index_sample=1.5, high_NA=True, vectorial=True)
+# optical_system2.compute_psf_and_otf(((2 * max_r, 2 * max_r, 2* max_z), (Nl, Nl, Nz)))
+# optical_system1p = System4f3D(alpha=angle1, refractive_index_medium=1.5 * 1.15, refractive_index_sample=1.5 * 1.15, high_NA=True, vectorial=True)
+# optical_system1p.compute_psf_and_otf(((2 * max_r, 2 * max_r, 2* max_z), (Nl, Nl, Nz)))
+# optical_system2p = System4f3D(alpha=angle2, refractive_index_medium=1.5 * 1.15, refractive_index_sample=1.5 * 1.15, high_NA=True, vectorial=True)
+# optical_system2p.compute_psf_and_otf(((2 * max_r, 2 * max_r, 2* max_z), (Nl, Nl, Nz)))
 
 widefield = configurations.get_widefield(dimensionality=3)
 conventional = configurations.get_2_oblique_s_waves_and_s_normal(theta, 1, 1, Mr = 3, Mt=1, dimensionality=3)
 conventional.clean_plane_waves()
+# ssnr_calc = SSNRSIM3D(optical_system, conventional)
+fR = 2 * optical_system.nm * np.sin(optical_system.alpha)
+fourier_peaks_wavevectors = np.array([spatial_wave.wavevector for spatial_wave in conventional.harmonics.values()])
+fI = np.max(np.array([(wavevector[0] ** 2 + wavevector[1] ** 2) ** 0.5 / (2 * np.pi) for wavevector in fourier_peaks_wavevectors]))
+q_cut_off_lateral = fR + fI
+
+ns = nsample
+fO = (ns - np.sqrt(ns**2 - optical_system.NA**2))
+fourier_peaks_wavevectors = np.array([spatial_wave.wavevector for spatial_wave in conventional.harmonics.values()])
+fI = np.max(np.array([wavevector[2] ** 2 for wavevector in fourier_peaks_wavevectors])) ** 0.5 / (2 * np.pi)
+q_cut_off_axial = fO + fI
+    
+
+apodization_widefield = AutocorrelationApodizationWidefield(optical_system)
+apodization_autoconvolution = AutocorrelationApodizationSIM3D(optical_system, conventional)
+apodization_filter_autoconvolution = apodization_autoconvolution.apodization_function
+
+apodization_ISM = AutocorrelationApodizationISMpSIM3D(optical_system, q_cut_off_lateral, q_cut_off_axial, 1)
+apodization_filter_ISM = apodization_ISM.apodization_function
+
+apodization_ISMp = AutocorrelationApodizationISMpSIM3D(optical_system, q_cut_off_lateral, q_cut_off_axial, 1.2)
+apodization_filter_ISMp = apodization_ISMp.apodization_function
+# apodizaition_filter_ISMp = apodiz
 apodization_triangular = TriangularApodizationSIM3D(optical_system, conventional, power=1, Ndense=201)
-
-
+apodization_triangular.power = 1
 apodization_filter1 = apodization_triangular.apodization_function
 apodization_triangular.power = 0.4 
 apodization_filter04 = apodization_triangular.apodization_function
-
-apodization_widefield = AutocorrelationApodizationWidefield(optical_system)
-
-apodization_ISM = AutocorrelationApodizationISM(optical_system_quasi, optical_system)
-apodization_filter_ISM = apodization_ISM.apodization_function
+scalebar_1 = ScaleBar(
+    dx= dx*wavelength,  
+    units='nm',        
+    length_fraction=0.3,
+    location='lower left',
+    color='white',
+    box_alpha=0,       
+    label_loc='top',
+    font_properties={'size': 25}
+    )
 
 fig, axes = plt.subplots(2, 2)
 axes[0, 0].imshow(apodization_filter1[:, :, Nz//2], cmap='gray')
 axes[0, 0].set_title("apodization, p=1")
+axes[0, 0].add_artist(scalebar_1)
 axes[0, 1].imshow(apodization_filter_ISM[:, :, Nz//2], cmap='gray')
 axes[0, 1].set_title("ISM")
 axes[1, 0].imshow(apodization_filter1[:, Nl//2, :], cmap='gray')
@@ -102,16 +145,6 @@ epsf1z= epsf1[Nl//2-az:Nl//2+az+1, Nl//2-az:Nl//2+az+1, Nz//2-az:Nz//2+az+1]
 epsfWfz = epsfWf[Nl//2-az:Nl//2+az+1, Nl//2-az:Nl//2+az+1, Nz//2-az:Nz//2+az+1]
 epsfIsm_coz = epsfIsm_co[Nl//2-az:Nl//2+az+1, Nl//2-az:Nl//2+az+1, Nz//2-az:Nz//2+az+1]
 
-scalebar_1 = ScaleBar(
-    dx= dx*488,  
-    units='nm',        
-    length_fraction=0.3,
-    location='lower left',
-    color='white',
-    box_alpha=0,       
-    label_loc='top',
-    font_properties={'size': 25}
-    )
 
 scalebar_2 = copy.deepcopy(scalebar_1)
     

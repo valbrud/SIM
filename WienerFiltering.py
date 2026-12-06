@@ -81,7 +81,8 @@ def filter_true_wiener_sim(image_ft,
                     average='rings',
                     numeric_noise=10**-8, 
                     mask = None, 
-                    match_high_frequencies=True):    
+                    match_high_frequencies=True, 
+                    debug=False):    
     """
     Applies a Winer filtering (deconvolution) procedure with a regularization filter
     set up to ensure the best contrast (True Wiener). In the (realistic) case of the unknown
@@ -182,22 +183,22 @@ def filter_true_wiener_sim(image_ft,
     # plt.show()
     ssnr = expand_ring_averages(ssnr_ra, ssnr_calculator.optical_system.otf_frequencies)
 
-    if image_ft.ndim == 3:
+    if image_ft.ndim == 3 and debug:
         fig, ax = plt.subplots(1, 2, figsize=(10,5))
         ax[0].plot(np.log1p((np.abs(obj2ra)))[:, obj2ra.shape[1]//2], label='total power')
         ax[0].plot(np.log1p((noise_power_ra).real)[:, obj2ra.shape[1]//2], label='noise power') 
         ax[0].legend()
         ax[1].plot(np.log1p(ssnr_ra[:, obj2ra.shape[1]//2].real), label='SSNR')
         ax[1].legend()
-        # plt.show()
-    else: 
+        plt.show()
+    elif image_ft.ndim == 2 and debug:
         fig, ax = plt.subplots(1, 2, figsize=(10,5))
         ax[0].plot(np.log1p((np.abs(obj2ra))), label='total power')
         ax[0].plot(np.log1p((noise_power_ra).real), label='noise power') 
         ax[0].legend()
         ax[1].plot(np.log1p(ssnr_ra.real), label='SSNR')
         ax[1].legend()
-        # plt.show()
+        plt.show()
 
 
     ssnr = np.where(ssnr_calculator.dj > numeric_noise, ssnr, numeric_noise)
@@ -205,7 +206,7 @@ def filter_true_wiener_sim(image_ft,
     # ssnr = np.where(ssnr_calculator.dj < numeric_noise, 0, ssnr)
     w = ssnr_calculator.dj / (ssnr)
     shape = image_ft.shape
-    if len(shape) == 3: 
+    if len(shape) == 3 and debug: 
         fig, ax = plt.subplots(1, 2, figsize=(10,5))
         ax[0].plot(np.log1p(10**3 * (ssnr))[shape[0]//2:, shape[1]//2, shape[2]//2])
         ax[0].axhline(np.log1p(10**3 ), color='r', linestyle='--')
@@ -217,15 +218,15 @@ def filter_true_wiener_sim(image_ft,
         ax[0].set_title('SSNR')
         ax[1].set_title('Regularization w and Dj')
         ax[1].legend()
-        # plt.show()
-    else: 
+        plt.show()
+    elif len(shape) == 2 and debug: 
         fig, ax = plt.subplots(1, 2, figsize=(10,5))
         ax[0].plot(np.log1p(ssnr)[shape[0]//2:, shape[1]//2])
         ax[1].plot(np.log1p((dja)[shape[0]//2:, shape[1]//2]))
         ax[1].plot(np.log1p((w)[shape[0]//2:, shape[1]//2]))    
         ax[0].set_title('SSNR')
         ax[1].set_title('Regularization w and Dj')
-        # plt.show()
+        plt.show()
 
     w = np.where(ssnr < 0.2, 10**9, w)
     w = np.where(ssnr_calculator.dj < numeric_noise, 10**9, w)
@@ -243,7 +244,7 @@ def filter_true_wiener_sim(image_ft,
     # ax[0].imshow(np.log1p(1 + (np.abs(image_ft)))[:, :, 3], cmap='viridis')
     # ax[1].imshow(np.log1p(1 + (np.abs(filtered)))[:, :, 3], cmap='viridis')
     # plt.show()
-    fig, ax, slider = utils.imshow3D(np.log1p(10**8 * np.abs(w)), axis='z', vmin=0, vmax=np.log1p(10**8), cmap='gray')
+    # fig, ax, slider = utils.imshow3D(np.log1p(10**8 * np.abs(w)), axis='z', vmin=0, vmax=np.log1p(10**8), cmap='gray')
     # plt.show()
     # plt.imshow(np.abs(filtered_image), cmap='gray')
     # plt.show()

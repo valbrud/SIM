@@ -37,12 +37,12 @@ import scipy
 # plt.imshow(np.log1p(np.abs(reco_ft)).T, cmap='gray', origin='lower')
 # plt.show()
 
-plt.rcParams['font.size'] = 30         # Sets default font size
-plt.rcParams['axes.titlesize'] = 30     # Title of the axes
-plt.rcParams['axes.labelsize'] = 30     # Labels on x and y axes
-plt.rcParams['xtick.labelsize'] = 30    # Font size for x-tick labels
-plt.rcParams['ytick.labelsize'] = 30    # Font size for y-tick labels
-plt.rcParams['legend.fontsize'] = 30    # Font size for legend
+plt.rcParams['font.size'] = 30 
+plt.rcParams['axes.titlesize'] = 30    
+plt.rcParams['axes.labelsize'] = 30     
+plt.rcParams['xtick.labelsize'] = 30   
+plt.rcParams['ytick.labelsize'] = 30    
+plt.rcParams['legend.fontsize'] = 30   
 
 N = 512
 wavelength = 680e-9
@@ -93,13 +93,13 @@ optical_system = System4f2D(alpha = alpha, refractive_index=nmedium, high_NA=Tru
 optical_system.compute_psf_and_otf((psf_size, N))
 # optical_system.psf = aberrated_psf_dict[(np.float64(1.17), np.float64(0.1224), np.float64(0.036))]
 # optical_system.otf = otf
-plt.plot(optical_system.otf_frequencies[0], optical_system.otf[:, N//2], label='Estimated OTF')
-plt.plot(optical_system.otf_frequencies[0], otf[:, N//2], label='FairSIM OTF')
-plt.xlabel('q, $1/\lambda$')
-plt.ylabel('Normalized value')
-plt.legend()
+# plt.plot(optical_system.otf_frequencies[0], optical_system.otf[:, N//2], label='Estimated OTF')
+# plt.plot(optical_system.otf_frequencies[0], otf[:, N//2], label='FairSIM OTF')
+# plt.xlabel('q, $1/\lambda$')
+# plt.ylabel('Normalized value')
+# plt.legend()
 # plt.savefig('reconstructions/images/OTF_comparison.png')
-plt.show()
+# plt.show()
 
 # optical_system.otf = otf
 # optical_system.otf /= np.amax(np.abs(optical_system.otf))
@@ -198,7 +198,7 @@ plt.plot(frc2[0], frc2[1], label='After offset correction')
 plt.xlabel('Spatial frequency, $1/\lambda$')
 plt.ylabel('FRC')
 plt.legend()
-plt.show()
+# plt.show()
 
 stack = (stack - offset) / gain
 stack[stack < 0] = 0
@@ -258,13 +258,16 @@ else:
         illumination=illumination,
         optical_system=optical_system,
         peak_estimation_method='interpolation',
-        phase_estimation_method='peak_phases',
+        phase_estimation_method='zero_order_subtraction',
         modulation_coefficients_method='ratios_inversion',
         peak_search_area_size=21,
         zooming_factor=100,
         max_iterations=2,
         debug_info_level=1,
-        first_order_peaks=False
+        phase_debug_info_level=2,
+        modulation_debug_info_level=2,
+        first_order_peaks=False, 
+        assume_uniform_shifts=True
     )
 
     illumination = pattern_estimator.estimate_illumination_parameters(stack)
@@ -272,6 +275,7 @@ else:
     illumination.save(illumination_file)
     print(f"Saved estimated illumination pattern.")
 
+quit()
 # for r in illumination.Mr:
 #     wavevector = illumination.get_wavevector((r, (2, 0)))
     
@@ -330,7 +334,7 @@ ax[1, 0].imshow(reconstructed_widefield.T, cmap='gray', origin='lower')
 ax[1, 0].set_title('Reconstructed Widefield')
 ax[1, 1].imshow(reconstructed_fourier.T, cmap='gray', origin='lower')
 ax[1, 1].set_title('Reconstructed Fourier')
-plt.show()
+# plt.show()
 
 
 ssnr_fourier = SSNRSIM2D(
@@ -391,18 +395,18 @@ ax[1].set_axis_off()
 ax[2].set_axis_off()
 ax[3].set_axis_off()
 fig.tight_layout()
-plt.show()
+# plt.show()
 
 fig, ax = plt.subplots(1, 4, figsize=(15, 5))
 # fig.suptitle('Apodized images')
-ax[0].imshow(np.abs(pseudo_widefield[100:300, 40:240]).T, cmap='gray', origin='lower')
+ax[0].imshow(np.abs(pseudo_widefield[400:600, 400:600]).T, cmap='gray', origin='lower')
 ax[0].set_title('a')
-ax[1].imshow(np.abs(apodized1[100:300, 40:240]).T, cmap='gray', origin='lower')
+ax[1].imshow(np.abs(apodized1[400:600, 400:600]).T, cmap='gray', origin='lower')
 ax[1].set_title('b')
-im = ax[2].imshow(np.abs(apodized04[100:300, 40:240]).T, cmap='gray', origin='lower')
+im = ax[2].imshow(np.abs(apodized04[400:600, 400:600]).T, cmap='gray', origin='lower')
 # plt.colorbar(im, ax=ax[2])
 ax[2].set_title('c')
-ax[3].imshow(np.abs(apodized_auto[100:300, 40:240]).T, cmap='gray', origin='lower')
+ax[3].imshow(np.abs(apodized_auto[400:600, 400:600]).T, cmap='gray', origin='lower')
 ax[3].set_title('d')
 ax[0].set_axis_off()
 ax[1].set_axis_off()
@@ -421,5 +425,5 @@ scalebar = ScaleBar(
     )
 ax[0].add_artist(scalebar)
 plt.show()
-# fig.savefig(os.path.join(current_dir, "Figures/experiments/apodization_comparison_tetraspec_680.png"), bbox_inches='tight')
+fig.savefig(os.path.join(current_dir, "Figures/experiments/apodization_comparison_tetraspec_680.png"), bbox_inches='tight')
 

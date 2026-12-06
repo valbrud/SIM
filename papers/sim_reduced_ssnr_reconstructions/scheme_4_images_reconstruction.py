@@ -9,189 +9,212 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 project_root = os.path.abspath(os.path.join(current_dir, "../.."))
 sys.path.append(project_root)
 sys.path.append(current_dir)
-
-from kernels import psf_kernel2d
-
+from PIL import Image
 from config.BFPConfigurations import BFPConfiguration
 from Illumination import IlluminationPlaneWaves2D
 from OpticalSystems import System4f2D
-import utils
-from SSNRCalculator import SSNRSIM2D, SSNRSIM2D4F
-import copy
-
+from SSNRCalculator import SSNRSIM2D, SSNRSIM2D4F, SSNRSIMGLS2D
 from SIMulator import SIMulator2D
-import copy
-import ShapesGenerator
 import Reconstructor
-from WienerFiltering import filter_true_wiener_sim
+from WienerFiltering import filter_true_wiener_sim, filter_self_consistent_wiener_tiling
 import hpc_utils
 import Apodization
-import resolution_measures
-
-plt.rcParams['font.size'] = 30         # Sets default font size
-plt.rcParams['axes.titlesize'] = 30     # Title of the axes
-plt.rcParams['axes.labelsize'] = 30     # Labels on x and y axes
-plt.rcParams['xtick.labelsize'] = 25    # Font size for x-tick labels
-plt.rcParams['ytick.labelsize'] = 25    # Font size for y-tick labels
-plt.rcParams['legend.fontsize'] = 25    # Font size for legend
+import resolution_measures 
+import ShapesGenerator
+from windowing import make_mask_cosine_edge2d
+plt.rcParams['font.size'] = 50         # Sets default font size
+plt.rcParams['axes.titlesize'] = 50     # Title of the axes
+plt.rcParams['axes.labelsize'] = 50     # Labels on x and y axes
+plt.rcParams['xtick.labelsize'] = 50    # Font size for x-tick labels
+plt.rcParams['ytick.labelsize'] = 50    # Font size for y-tick labels
+plt.rcParams['legend.fontsize'] = 27    # Font size for legend
+plt.rcParams['axes.linewidth'] = 2.0
+plt.rcParams['lines.linewidth'] = 2.0
 
 configurations = BFPConfiguration(refraction_index=1.5)
 
 alpha = 2 * np.pi / 5
 NA = 1.5 * np.sin(alpha)
-N = 1001
-dx = 1 / (8 * NA)
+N = 617
+dx = 1 / (8 * NA) / 1.1
 dy = dx
 max_r = N//2 * dx
 x = np.linspace(-max_r, max_r, N)
 y = np.copy(x)
-print(x)
 fx = np.linspace(-1 / (2 * dx), 1 / (2 * dx), N)
 fy = np.linspace(-1 / (2 * dy), 1 / (2 * dy), N)
 fr = fx[N//2:] / (2 * NA)
 
 psf_size = 2 * np.array((max_r, max_r))
 
-k = 0.65
 optical_system = System4f2D(alpha=alpha, refractive_index=1.5, vectorial=True)
 optical_system.compute_psf_and_otf((psf_size, N))
-illumination_3waves3d = configurations.get_2_oblique_s_waves_and_s_normal(
-    np.asin(np.sin(alpha) * k), 1, 0, 3, Mt=1
-)
-illumination = IlluminationPlaneWaves2D.init_from_3D(
-    illumination_3waves3d
-)
-illumination.set_spatial_shifts_diagonally(Mt=3)
 
-noise_estimator = SSNRSIM2D(illumination, optical_system, imperfect_phase_shifts=False)
-ssnr_conventional = noise_estimator.ring_average_ssnri()
+# Reduced-image reconstruction schemes (see ReconstructorFourierDomain2D4F.reconstruct)
+SCHEMES = ['3x3', '4x3', '6x4']
+SCHEME_COLORS = {'3x3': 'green', '4x3': 'tab:blue', '6x4': 'tab:orange'}
+K_CUTOFFS = [0.5, 0.65, 0.8]
+K_IMAGES = 0.65                      # k for which the reconstructed images are shown
+IMAGE_SCHEMES = ['3x3', '6x4']      # reduced schemes shown as images (next to the ideal 9F)
 
-noise_estimator_reduced = SSNRSIM2D4F(illumination, optical_system, imperfect_phase_shifts=False)
-ssnr_reduced = (illumination.Mr + 1) / (illumination.Mr * illumination.Mt) * noise_estimator_reduced.ring_average_ssnri()
-# plt.imshow(np.log1p(10**5 *np.abs(noise_estimator_reduced.dj)), extent=(fx[0] / (2*NA), fx[-1] / (2*NA), fy[0] / (2*NA), fy[-1] / (2*NA)))
-# plt.show()
-# fig, ax = plt.subplots(1, 2, figsize=(10, 8))
-# ax[0].plot(fr, ssnr_conventional, label='conventional')
-# ax[0].plot(fr, ssnr_reduced, label='reduced')
-# ax[0].legend()
-# ax[0].set_xlim(0, 1.5)
-# ax[1].plot(fr, ssnr_conventional / ssnr_reduced, label='advantage')
-# ax[1].set_xlim(0, 1.5)
-# ax[1].legend()
-# plt.show()
+CROPx = slice(N//2-5, N//2 + 115)
+CROPy = slice(N//2 - 30, N//2 + 90)
 
-# image = ShapesGenerator.generate_random_lines(
-#     image_size=psf_size,
-#     point_number=N,
-#     line_width=0.4,
-#     num_lines=100,
-#     intensity=10**3
-# )
-scalebar = ScaleBar(
-    dx= dx*488,        
-    units='nm',        
-    length_fraction=0.3,
-    location='lower left',
-    color='white',
-    box_alpha=0,       
-    label_loc='top',
-    font_properties={'size': 25}
-    )
-
-# image_n1 = ShapesGenerator.generate_random_lines(psf_size, N, 0.1, 300, 2*10**4, generate_default=True)
-image_n1 = np.load(current_dir + f"/Figures/simulations/line_object.npy")
+# The same object (and two noise realisations of it) is used for every k
+image_n1 = Image.open('resolution_templates/1951usaf_test_target.jpg').convert('L')
+image_n1 = np.array(image_n1, dtype=np.float32)[50:N+50, :N]
+mask = make_mask_cosine_edge2d((N, N), 100)
+# image_n1 = ShapesGenerator.generate_filaments((N, N), length_density=0.38)
+image_n1 -= image_n1.min()
+image_n1 /= image_n1.max()
+image_n1 *= 10**4 
+image_n1 *= mask
 image_n2 = np.copy(image_n1)
-print(np.average(image_n1))
-# fig, ax = plt.subplots()
-# ax.imshow(image_n1)
-# ax.set_axis_off()
-# ax.add_artist(scalebar)
-# # fig.savefig(current_dir + f"/Figures/simulations/line_object.png", bbox_inches='tight', pad_inches=0.01)
+print('photon_count',np.sum(image_n1)/image_n1.size)
+# quit()
+# plt.imshow(image_n1, cmap='gray')
 # plt.show()
 
+def ssnr_from_frc(frc):
+    """
+    SSNR of a reconstruction from the FRC between two independent reconstructions:
+    FRC = SSNR / (1 + SSNR)   <=>   SSNR = FRC / (1 - FRC),   1 + SSNR = 1 / (1 - FRC).
+    Negative FRC values (pure noise) are clipped to 0.
+    """
+    frc = np.clip(np.real(frc), 0, 1 - 1e-12)
+    return frc / (1 - frc)
 
-# exit()
 
-simulator = SIMulator2D(illumination, optical_system)
-noiseless_images_n1 = simulator.generate_noiseless_sim_images(image_n1)
-noiseless_images_n2 = simulator.generate_noiseless_sim_images(image_n2)
-widefield_n1_noiseless = np.sum(noiseless_images_n1[0], axis=0) / illumination.Mt
-widefield_n2_noiseless = np.sum(noiseless_images_n2[0], axis=0) / illumination.Mt
-widefield_n1_noisy =  np.random.poisson(widefield_n1_noiseless)
-widefield_n2_noisy = np.random.poisson(widefield_n2_noiseless)
+def wiener_apodized_image(reconstructed_ft, noise_estimator, apodization):
+    filtered_ft, _, _ = filter_true_wiener_sim(reconstructed_ft, noise_estimator)
+    return hpc_utils.wrapped_ifftn(filtered_ft * apodization.ideal_otf).real
 
-noisy_images_n1 = simulator.add_noise(noiseless_images_n1)
-noisy_images_n2 = simulator.add_noise(noiseless_images_n2)
-# widefield_n1_noisy = np.sum(noisy_images_n1[0], axis=0) / illumination.Mt
-# widefield_n2_noisy = np.sum(noisy_images_n2[0], axis=0) / illumination.Mt
 
-# for image in noisy_images[0]:
-#     plt.imshow(np.log1p(10**8 * np.abs(hpc_utils.wrapped_fftn(image))))
-#     plt.show()
+def run_for_k(k, make_images=False):
+    """Simulate, reconstruct (9F + 3 reduced schemes) and return SSNR curves (and images) for cut-off k."""
+    illumination_3waves3d = configurations.get_2_oblique_s_waves_and_s_normal(
+        np.asin(np.sin(alpha) * k), 1, 0, 3, Mt=1
+    )
+    illumination = IlluminationPlaneWaves2D.init_from_3D(illumination_3waves3d)
+    illumination.set_spatial_shifts_diagonally(Mt=3)
 
-reconstructor_conventional = Reconstructor.ReconstructorFourierDomain2D(illumination, optical_system, effective_kernels=noise_estimator.effective_kernels_ft, return_ft=True, unitary=True)
-reconstructor_reduced = Reconstructor.ReconstructorFourierDomain2D4F(illumination, optical_system, return_ft=True, unitary=True)
+    # Fair photon counting: 9F uses Mr*Mt raw images, 4F only Mr + 1. Every 4F raw image gets
+    # (Mr*Mt)/(Mr+1) (= 9/4) times the intensity, so both schemes use the same total photon budget.
+    photon_factor_4f = illumination.Mr * illumination.Mt / (illumination.Mr + 1)
 
-noisy_images_reduced1 = [widefield_n1_noisy]
-noisy_images_reduced2 = [widefield_n2_noisy]
-for r in range(illumination.Mr):
-    noisy_images_reduced1.append(noisy_images_n1[r][0])
-    noisy_images_reduced2.append(noisy_images_n2[r][0])
+    # ---- theory: conventional 9F and the three reduced schemes ----
+    noise_estimator = SSNRSIMGLS2D(illumination, optical_system, imperfect_phase_shifts=False)
+    ssnr_theory_conventional = noise_estimator.ring_average_ssnri()
+    noise_estimators_reduced, ssnr_theory_reduced = {}, {}
+    for scheme in SCHEMES:
+        noise_estimators_reduced[scheme] = SSNRSIM2D4F(illumination, optical_system, imperfect_phase_shifts=False, scheme=scheme)
+        # (Mr+1)/(Mr*Mt) = fewer images at equal intensity; times photon_factor_4f = equal photon budget (-> 1)
+        ssnr_theory_reduced[scheme] = ((illumination.Mr + 1) / (illumination.Mr * illumination.Mt) * photon_factor_4f
+                                       * noise_estimators_reduced[scheme].ring_average_ssnri())
 
-reconstructed_conventional_ft1 = reconstructor_conventional.reconstruct(noisy_images_n1)
-reconstructed_reduced_ft1 = reconstructor_reduced.reconstruct(noisy_images_reduced1)
-reconstructed_conventional_ft2 = reconstructor_conventional.reconstruct(noisy_images_n2)
-reconstructed_reduced_ft2 = reconstructor_reduced.reconstruct(noisy_images_reduced2)
-# plt.imshow(np.log1p(np.abs(reconstructed_conventional_ft1)))
-# plt.show()
-# plt.imshow(np.log1p(np.abs(reconstructed_reduced_ft1)))
-# plt.show()
+    # ---- simulated data: two independent noise realisations ----
+    simulator = SIMulator2D(illumination, optical_system)
+    noiseless_images_n1 = simulator.generate_noiseless_sim_images(image_n1)
+    noiseless_images_n2 = simulator.generate_noiseless_sim_images(image_n2)
+    widefield_n1_noiseless = np.sum(noiseless_images_n1[0], axis=0) / illumination.Mt
+    widefield_n2_noiseless = np.sum(noiseless_images_n2[0], axis=0) / illumination.Mt
+    # 9F data: all Mr*Mt raw images at the nominal intensity
+    noisy_images_n1 = simulator.add_noise(noiseless_images_n1)
+    noisy_images_n2 = simulator.add_noise(noiseless_images_n2)
 
-frc_ax, frc_conventional = resolution_measures.frc(reconstructed_conventional_ft1, reconstructed_conventional_ft2, is_fourier=True, num_bins=N//2 +1)
-frc_ax, frc_reduced = resolution_measures.frc(reconstructed_reduced_ft1, reconstructed_reduced_ft2, is_fourier=True, num_bins=N//2 + 1)
-fig1, ax1 = plt.subplots(figsize=(9, 8))
-ax1.set_yscale('log')
-ax1.plot(fr, 1 + (1/(1 - frc_conventional)), color='black', label='9F')
-ax1.set_xlabel('$f_r [2NA/\\lambda]$')
-ax1.set_ylabel('1 + SSNR')
-ax1.plot(fr, 1 + (1/(1 - frc_reduced)), color='green', label='4F')
-ax1.set_xlim(max(2*k - 1, 0), 1 + k)
-ax1.set_ylim(bottom=1, top = 2* 10**4)
-ax1.legend()
-fig1.savefig(current_dir + f"/Figures/simulations/ssnr_4f.png", bbox_inches='tight', pad_inches=0.05)
+    # 4F data: [widefield, one structured image per rotation], each with photon_factor_4f times the
+    # intensity, Poisson noise drawn independently, then scaled back so the signal level is unchanged
+    # (the noise variance is thereby reduced by photon_factor_4f).
+    def noisy_4f(noiseless_image):
+        return np.random.poisson(photon_factor_4f * noiseless_image) / photon_factor_4f
+    noisy_images_reduced1 = [noisy_4f(widefield_n1_noiseless)]
+    noisy_images_reduced2 = [noisy_4f(widefield_n2_noiseless)]
+    for r in range(illumination.Mr):
+        noisy_images_reduced1.append(noisy_4f(noiseless_images_n1[r][0]))
+        noisy_images_reduced2.append(noisy_4f(noiseless_images_n2[r][0]))
 
-fig2, ax2 = plt.subplots(figsize=(9, 8))
-ax2.plot(fr, (1 - frc_reduced) / (1 - frc_conventional), color='green', label='numerical')
-ax2.plot(fr, ssnr_conventional / ssnr_reduced, color='black', label='theory')
-ax2.legend()
-ax2.set_xlabel('$f_r [2NA/\\lambda]$')
-ax2.set_ylabel('SSNR ratio')
-ax2.set_xlim(max(2*k-1, 0), 1 + k)
-ax2.set_ylim(bottom=0, top = 40)
-# ax[1].set_xlim(max(2*k-1, 0), 1 + k)
-# ax[1].set_ylim(0, 100)
+    # ---- reconstructions and numerical SSNR ----
+    reconstructor_conventional = Reconstructor.ReconstructorFourierDomain2D(
+        illumination, optical_system, effective_kernels=noise_estimator.effective_kernels_ft, return_ft=True, unitary=True)
+    reconstructor_reduced = Reconstructor.ReconstructorFourierDomain2D4F(
+        illumination, optical_system, return_ft=True, unitary=True)
+
+    reconstructed_conventional_ft1 = reconstructor_conventional.reconstruct(noisy_images_n1)
+    reconstructed_conventional_ft2 = reconstructor_conventional.reconstruct(noisy_images_n2)
+    _, frc_conventional = resolution_measures.frc(
+        reconstructed_conventional_ft1, reconstructed_conventional_ft2, is_fourier=True, num_bins=N//2 + 1)
+
+    result = {
+        'ssnr_numerical': {'9F': ssnr_from_frc(frc_conventional)},
+        'ssnr_theory_conventional': ssnr_theory_conventional,
+        'ssnr_theory_reduced': ssnr_theory_reduced,
+        'images': {},
+    }
+    reconstructed_reduced_ft1 = {}
+    for scheme in SCHEMES:
+        reconstructed_reduced_ft1[scheme] = reconstructor_reduced.reconstruct(noisy_images_reduced1, scheme=scheme)
+        reconstructed_ft2 = reconstructor_reduced.reconstruct(noisy_images_reduced2, scheme=scheme)
+        _, frc_reduced = resolution_measures.frc(
+            reconstructed_reduced_ft1[scheme], reconstructed_ft2, is_fourier=True, num_bins=N//2 + 1)
+        result['ssnr_numerical'][scheme] = ssnr_from_frc(frc_reduced)
+
+    # ---- Wiener filtering + apodization for the images ----
+    if make_images:
+        apodization = Apodization.AutocorrelationApodizationSIM2D(optical_system, illumination)
+        result['images']['9F (ideal)'] = wiener_apodized_image(reconstructed_conventional_ft1, noise_estimator, apodization)
+        for scheme in IMAGE_SCHEMES:
+            result['images'][f'4F {scheme}'] = wiener_apodized_image(
+                reconstructed_reduced_ft1[scheme], noise_estimators_reduced[scheme], apodization)
+    return result
+
+
+results = {k: run_for_k(k, make_images=(k == K_IMAGES)) for k in K_CUTOFFS}
+
+# ------------------------------------------------------------------ figure: 3 x 3
+fig, axes = plt.subplots(3, 3, figsize=(30, 30),)
+
+# row 1: numerical SSNR for each k
+for ax, k in zip(axes[0], K_CUTOFFS):
+    ssnr = results[k]['ssnr_numerical']
+    ax.plot(fr, 1 + ssnr['9F'], color='black', label='9F')
+    for scheme in SCHEMES:
+        if scheme != '4x3':
+            ax.plot(fr, 1 + ssnr[scheme], color=SCHEME_COLORS[scheme], label=f'4F {scheme}')
+    ax.set_yscale('log')
+    ax.set_xlim(0, 1 + k)
+    ax.set_ylim(bottom=1, top=10**6)
+    ax.set_xlabel('$f_r [2NA/\\lambda]$')
+    if ax is axes[0, 0]:
+        ax.set_ylabel('1 + SSNR')
+    ax.legend()
+
+# row 2: theoretical SSNR ratio 9F / 4F for each k
+for ax, k in zip(axes[1], K_CUTOFFS):
+    for scheme in SCHEMES:
+        ax.plot(fr, results[k]['ssnr_theory_conventional'] / results[k]['ssnr_theory_reduced'][scheme],
+                color=SCHEME_COLORS[scheme], label=f'4F {scheme}')
+    ax.set_xlim(0, (1+k)*0.95)
+    peak = max(np.amax((results[k]['ssnr_theory_conventional'] / results[k]['ssnr_theory_reduced'][scheme])[:-150]) for scheme in SCHEMES)
+    ax.set_ylim(bottom=0, top=peak / 0.8)
+    ax.set_xlabel('$f_r [2NA/\\lambda]$')
+    if ax is axes[1, 0]:
+        ax.set_ylabel(r'$SSNR_{9F}/SSNR_{4F}$')
+    ax.legend()
+
+# row 3: reconstructed images for k = K_IMAGES
+for i, (ax, (name, image)) in enumerate(zip(axes[2], results[K_IMAGES]['images'].items())):
+    ax.imshow(image[CROPx, CROPy], cmap='inferno', vmin=np.min(image[CROPx, CROPy]), vmax=np.max(image[CROPx, CROPy]))
+    ax.set_axis_off()
+    if i == 0:
+        ax.add_artist(ScaleBar(dx=dx * 488, units='nm', length_fraction=0.3, location='lower left',
+                               color='white', box_alpha=0, label_loc='top', font_properties={'size': 30}))
+
+for ax in axes[:2].flat:
+    ax.set_xticks([0.0, 0.5, 1.0, 1.5], ['0.0', '0.5', '1.0', '1.5'])
+
+for ax, title in zip(axes.flat, 'abcdefghi'):
+    ax.set_title(title)
+
+fig.tight_layout(w_pad=0.5)
+fig.savefig(current_dir + "/Figures/simulations/ssnr_4f_schemes_overview.png", dpi=300, bbox_inches='tight', pad_inches=0.05)
 plt.show()
-fig2.savefig(current_dir + f"/Figures/simulations/ssnr_ratios_4f.png", bbox_inches='tight', pad_inches=0.05)
-# apodization = Apodization.AutocorrelationApodizationSIM2D(optical_system, illumination)
-# apodized_perfect_ft = filtered_perfect_ft * apodization.ideal_otf
-# apodized_imperfect_ft = filtered_imperfect_ft * apodization.ideal_otf
-
-# apodized_perfect = hpc_utils.wrapped_ifftn(apodized_perfect_ft).real
-# apodized_imperfect = hpc_utils.wrapped_ifftn(apodized_imperfect_ft).real
-
-
-# fig, axes = plt.subplots(1, 2)
-# axes[0].imshow(apodized_perfect)
-# axes[1].imshow(apodized_imperfect)
-# plt.show()
-
-# fig, ax = plt.subplots(figsize=(10, 8))
-# ax.plot(fr, ssnr_imperfect_measured[N//2, N//2:]/ssnr_perfect_measured[N//2, N//2:], label='measured')
-# ax.plot(fr, ssnr_imperfect/ssnr_perfect, label='theory')
-# ax.legend()
-# ax.set_xlim(0, 1.5)
-# ax.set_ylim(0.4, 0.8)
-# ax.set_xlabel('$f_r [LCF]$')
-# ax.set_ylabel(r"$\langle SSNR_{n-u} \rangle /\langle SSNR_{u} \rangle$")
-# plt.show()
-# # fig.savefig(current_dir + f"/Figures/simulations/ssnr_ratios_square.png", bbox_inches='tight', pad_inches=0.01)

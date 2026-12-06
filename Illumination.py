@@ -803,7 +803,7 @@ class PlaneWavesSIM(Illumination, PeriodicStructure):
                         raise KeyError(f"Key {index} not found in new amplitudes!")
                     self.harmonics[index].amplitude = new_amplitudes[index]
         self.normalize_spatial_waves()
-        
+
     def clean_plane_waves(self, threshold=1e-3):
         """
         Remove plane waves with low amplitude.
@@ -936,7 +936,7 @@ class IlluminationPlaneWaves3D(PlaneWavesSIM):
         illumination = cls(intensity_harmonics_dict, dimensions, Mr, spatial_shifts, angles, plane_waves)
         return illumination
     
-    def project_in_quasi_2D(self, dz=None, return2D=False):
+    def project_in_quasi_2D(self, dz=None, return_2D=False):
         """
         Project the 3D illumination pattern into a quasi-2D plane by averaging over the non-projective dimension(s).
         If dz is not provided, preserves only a harmonic structure w.r.t common 3D SIM conventions. If dz is provided, considers the projection to be an actual 
@@ -944,7 +944,7 @@ class IlluminationPlaneWaves3D(PlaneWavesSIM):
         
         Args:
             dz (float, optional): If provided, the projection is considered as an actual slice of the illumination pattern at a given depth.
-            return2D (bool, optional): If True, returns a 2D illumination pattern. Defaults to False.
+            return_2D (bool, optional): If True, returns a 2D illumination pattern. Defaults to False.
         """
         new_harmonics_dict = {}
         for sim_index in self.rearranged_indices:
@@ -959,7 +959,7 @@ class IlluminationPlaneWaves3D(PlaneWavesSIM):
                 
                 harmonic.phase=0
                 harmonic.wavevector = np.array([harmonic.wavevector[0], harmonic.wavevector[1], 0])
-                if return2D:
+                if return_2D:
                     sim_index = (sim_index[0], sim_index[1])
                 if not sim_index in new_harmonics_dict:
                     new_harmonics_dict[sim_index] = harmonic
@@ -971,7 +971,7 @@ class IlluminationPlaneWaves3D(PlaneWavesSIM):
 
         illumination_projected = IlluminationPlaneWaves3D(new_harmonics_dict, self.dimensions, self.Mr, self.spatial_shifts, self.angles, self.source_electromagnetic_plane_waves)
         illumination_projected.phase_matrix = self.phase_matrix        
-        return illumination_projected if not return2D else IlluminationPlaneWaves2D.init_from_3D(illumination_projected, self.dimensions[:2], force=False)
+        return illumination_projected if not return_2D else IlluminationPlaneWaves2D.init_from_3D(illumination_projected, self.dimensions[:2], force=False)
 
     @staticmethod
     def index_harmonics(waves_list: list[Sources.IntensityHarmonic3D], base_vector_lengths: tuple[float, float, float]) -> dict[tuple[int, int, int],

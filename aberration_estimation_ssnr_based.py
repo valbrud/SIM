@@ -28,7 +28,7 @@ import kernels
 import WienerFiltering
 import SSNRCalculator
 import time
-from PatternEstimation.ModulationEstimator import ModulationPeakHeightRatioEstimator, ModulationRatiosInversionEstimator
+from PatternEstimation.ModulationEstimator import ModulationPeakHeightRatioEstimator, ModulationEstimatorInversionSymmetry
 from itertools import combinations
 
 
@@ -95,7 +95,7 @@ def compute_modulations(spatial_frequency_orders,
                         illumination: Illumination.PlaneWavesSIM, 
                         optical_system: OpticalSystems.OpticalSystem2D, 
                         effective_kernels: dict[tuple[int, tuple[int, ...]], np.ndarray] = None) -> dict[int, np.ndarray]:
-    modulation_estimator = ModulationRatiosInversionEstimator(
+    modulation_estimator = ModulationEstimatorInversionSymmetry(
         illumination,
         optical_system,
         effective_otfs=effective_kernels,

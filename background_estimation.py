@@ -28,7 +28,7 @@ def generate_OTF_matrix(psf_stack, illumination, optical_system, z_values):
     g_matrix_sim = np.zeros((n_slices, *g_vector.shape), dtype=np.complex128)
     for i, g_em in enumerate(g_vector):
         if illumination.dimensionality == 3:
-            illumination_emission = illumination.project_in_quasi_2D(dz=z_values[i], return2D=True)
+            illumination_emission = illumination.project_in_quasi_2D(dz=z_values[i], return_2D=True)
             # plt.imshow(illumination_emission.get_illumination_density(optical_system.x_grid), cmap='gray')
             # plt.show()
         else:
@@ -37,7 +37,7 @@ def generate_OTF_matrix(psf_stack, illumination, optical_system, z_values):
 
         for j, psf in enumerate(psf_stack):
             if illumination.dimensionality == 3:
-                illumination_reconstruction = illumination.project_in_quasi_2D(dz=z_values[j], return2D=True)
+                illumination_reconstruction = illumination.project_in_quasi_2D(dz=z_values[j], return_2D=True)
                 # fig, ax = plt.subplots(2, 5)
                 # for n in range(5):
                 #     ax[0, n].imshow(illumination_emission.get_illumination_density(optical_system.x_grid, r=0, n=n), cmap='gray')
@@ -65,7 +65,7 @@ def generate_image_vector(stack, psf_stack, illumination, optical_system, z_valu
 
     for i, psf in enumerate(psf_stack):
         if illumination.dimensionality == 3:
-            illumination_reconstruction = illumination.project_in_quasi_2D(dz=z_values[i], return2D=True)
+            illumination_reconstruction = illumination.project_in_quasi_2D(dz=z_values[i], return_2D=True)
             # plt.imshow(illumination_reconstruction.get_illumination_density(optical_system.x_grid), cmap='gray')
             # plt.show()
         else:
@@ -81,7 +81,7 @@ def generate_image_vector(stack, psf_stack, illumination, optical_system, z_valu
         ax[1, i].imshow(np.real(hpc_utils.wrapped_ifftn(image_vector_ft[i])), cmap='gray')
         ax[0, i].axis('off')
         ax[1, i].axis('off')
-    plt.show()
+    # plt.show()
     return image_vector_ft
 
 
@@ -130,8 +130,8 @@ def estimate_background(stack, psf_stack, illumination, optical_system, z_values
     plt.colorbar(im1, cmap='gray', ax=ax[1])
     plt.colorbar(im2, cmap='gray', ax=ax[2])
     plt.colorbar(im3, cmap='gray', ax=ax[3])
-    plt.show()
-    
+    # plt.show()
+    # 
     sanity_check = Ginv @ G
     fig, ax = plt.subplots(1, 4)
     im0 = ax[0].imshow(np.real(g_matrix_expanded_inv))
@@ -142,7 +142,7 @@ def estimate_background(stack, psf_stack, illumination, optical_system, z_values
     plt.colorbar(im1, cmap='gray', ax=ax[1])
     # plt.colorbar(im2, cmap='gray', ax=ax[2])
     # plt.colorbar(im3, cmap='gray', ax=ax[3])
-    plt.show()
+    # plt.show()
 
     f = (Ginv @ I[..., np.newaxis])[..., 0]
     # for i in range(len(g_vector)):
