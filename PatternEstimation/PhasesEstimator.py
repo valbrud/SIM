@@ -1,4 +1,4 @@
-# PhasesEstimator.py v5.4: dynamic_amplitudes option (moduli in the phase matrix), debug: steps per estimated order + figures at level 2, energy ratio instead of share. v5.3: order moduli free per frame (energy matrix of the frame spectra with the zero order direction removed), compact debug output. v5.2: joint fit, normalisation, peak_radius. v5.1: regression = dominant eigenvector of the noise-subtracted energy matrix (no reference frame). v5.0: zero order subtraction rewritten: n_strongest pixels, modes 'regression' / 'histogram', no regions beyond the Voronoi cell, no fallbacks
+# PhasesEstimator.py v5.7: ignore_orders: the ignored orders are used nowhere in an estimate (ZOS: scale factors, pixel regions, separation, offset; regression: competing copies); in ZOS they only fix the sign ambiguity of their own phases. v5.5: ignore_orders (all estimators, orders m as in the harmonics keys), old name PhasesZeroOrderRemovalEstimator removed. v5.4: dynamic_amplitudes option (moduli in the phase matrix), debug: steps per estimated order + figures at level 2, energy ratio instead of share. v5.3: order moduli free per frame (energy matrix of the frame spectra with the zero order direction removed), compact debug output. v5.2: joint fit, normalisation, peak_radius. v5.1: regression = dominant eigenvector of the noise-subtracted energy matrix (no reference frame). v5.0: zero order subtraction rewritten: n_strongest pixels, modes 'regression' / 'histogram', no regions beyond the Voronoi cell, no fallbacks
 from __future__ import annotations
 
 """
@@ -42,12 +42,14 @@ import Reconstructor
 import matplotlib.pyplot as plt
 
 class PhasesEstimator:
+    _resolves_sublattice = False         # True: the estimator resolves the ambiguity of the phases of the ignored orders by continuity along the frames (see _check_determined)
     def __init__(self,
                  illumination: PlaneWavesSIM,
                  optical_system: OpticalSystem,
                  first_order_phases: bool = True,
                  phase_estimation_method: str = 'autocorrelation',
-                 debug_info_level: int = 1):
+                 debug_info_level: int = 1,
+                 ignore_orders: tuple = ()):
         utils.validate_init_types(
             illumination=(illumination, PlaneWavesSIM),
             optical_system=(optical_system, OpticalSystem),
@@ -66,6 +68,31 @@ class PhasesEstimator:
         self._m = utils.select_up_to_inversion(self.illumination.harmonics)
         if first_order_phases:
             self._m = self.illumination.filter_first_orders(self._m)
+        ignored = {tuple(sign * v for v in m) for m in ignore_orders for sign in (1, -1)}
+        self._ignored = {key for key in self.illumination.harmonics if key[1] in ignored}      # not estimated: their phases follow from the others, phi_{n,m} = m . beta_n (as with first_order_phases)
+        if self._ignored:
+            self._m = [key for key in self._m if key not in self._ignored]
+            self._check_determined()
+
+    def _check_determined(self):
+        """the estimated orders must fix the phases of all orders (rank); if their indices generate only a sublattice (gcd of the minors g > 1, e.g. the second harmonics (2, 0), (0, 2)
+        without the orders between them) the others are fixed up to multiples of 2 pi / g in every frame: resolved by the continuity of the base phases along the frames"""
+        import math
+        nd = self.illumination.find_non_degenerate_dimensions()
+        for r in range(self.illumination.Mr):
+            rows = sorted({tuple(m[i] for i in nd) for (r_, m) in (self._m if self.first_order_only else self.illumination.harmonics) if r_ == r and (r, m) not in self._ignored and any(m[i] for i in nd)})
+            if np.linalg.matrix_rank(np.array(rows, dtype=float)) < len(nd):
+                raise ValueError(f"ignore_orders: the remaining orders {rows} do not determine the phases of all orders (rotation r = {r})")
+            minors = [round(abs(np.linalg.det(np.array(sub, dtype=float)))) for sub in itertools.combinations(rows, len(nd))]
+            if math.gcd(*minors) > 1 and not self._resolves_sublattice:
+                raise ValueError(f"ignore_orders: the remaining orders {rows} fix the other phases only up to multiples of 2 pi / {math.gcd(*minors)} per frame, {type(self).__name__} cannot resolve that (PhasesZeroOrderSubtractionEstimator can)")
+            if self.debug_info_level and math.gcd(*minors) > 1:
+                print(f"ignore_orders: r = {r}, the remaining orders {rows} fix the other phases up to multiples of 2 pi / {math.gcd(*minors)} per frame (continuity along the frames, |step| < pi / {math.gcd(*minors)})")
+
+    @property
+    def _linear(self) -> bool:
+        """True: the phases of all orders are tied, phi_{n,m} = m . beta_n"""
+        return self.first_order_only or bool(self._ignored)
 
     def estimate_phases(self,
                         stack: np.ndarray | None = None,
@@ -91,7 +118,10 @@ class PhasesEstimator:
                     if index[0] == r and index[1] == n and tuple([r, m]) in self._m:
                         vec_m.append(np.array([m[i] for i in non_degenerate_dimensions]))
                         vec_phases.append(np.angle(phase_matrix[index]))
-                base_phase_vectors = np.linalg.solve(np.array(vec_m), np.array(vec_phases))
+                vec_m, vec_phases = np.array(vec_m, dtype=float), np.array(vec_phases)
+                if np.linalg.matrix_rank(vec_m) < len(non_degenerate_dimensions):
+                    raise ValueError(f"the estimated orders do not determine the phases of all orders (r = {r}); ignore_orders / first_order_phases leave too few orders")
+                base_phase_vectors = np.linalg.solve(vec_m, vec_phases) if len(vec_m) == len(non_degenerate_dimensions) else self._base_phases(vec_m, vec_phases)
 
                 for harmonic in self.illumination.harmonics:
                     r_, m = harmonic
@@ -99,6 +129,17 @@ class PhasesEstimator:
                         phase = np.dot(np.array([m[i] for i in non_degenerate_dimensions]), np.array(base_phase_vectors))
                         phase_matrix[r, n, m] = np.exp(1j * phase)
         return phase_matrix
+
+    @staticmethod
+    def _base_phases(vec_m: np.ndarray, angles: np.ndarray) -> np.ndarray:
+        """base phases from more orders than base phases: wrapped least squares of angles = vec_m . base (mod 2 pi)"""
+        d = vec_m.shape[1]
+        grid = np.linspace(-np.pi, np.pi, 72 if d < 3 else 36, endpoint=False)
+        candidates = np.array(np.meshgrid(*([grid] * d), indexing='ij')).reshape(d, -1).T
+        target = np.exp(1j * angles)
+        start = candidates[np.argmin(np.sum(np.abs(np.exp(1j * (candidates @ vec_m.T)) - target) ** 2, axis=1))]
+        residual = lambda x: np.concatenate([(np.exp(1j * (vec_m @ x)) - target).real, (np.exp(1j * (vec_m @ x)) - target).imag])
+        return scipy.optimize.least_squares(residual, start).x
 
     @staticmethod
     def _dict_to_tensor(data: dict, *index_grids) -> np.ndarray:
@@ -171,7 +212,7 @@ class PhasesAutocorrelationEstimator(PhasesEstimator):
                 phase_matrix[(r, n, m_idx[1])] = np.exp(1j * phase_val)
                 phase_matrix[(r, n, tuple(-v for v in m_idx[1]))] = np.exp(-1j * phase_val)
 
-        if self.first_order_only:
+        if self._linear:
             phase_matrix = self._compute_full_phase_matrix_from_first_order_phases(phase_matrix)
         return phase_matrix
 
@@ -268,7 +309,7 @@ class PhasesCrossCorrelationEstimator(PhasesEstimator):
                     if not self.first_order_only:
                         phase_matrix[(r, n, tuple(-v for v in m))] = np.exp(-1j * x_opt[n, h])
 
-        if self.first_order_only:
+        if self._linear:
             phase_matrix = self._compute_full_phase_matrix_from_first_order_phases(phase_matrix)
         return phase_matrix
 
@@ -289,7 +330,7 @@ class PhasesPeakValueEstimator(PhasesEstimator):
                 phase_matrix[(r, n, tuple(-v for v in m))] = np.exp(1j * np.angle(ft))
                 phase_matrix[(r, n, tuple([0] * self.optical_system.dimensionality))] = 1.0 + 0.0j
 
-        if self.first_order_only:
+        if self._linear:
             phase_matrix = self._compute_full_phase_matrix_from_first_order_phases(phase_matrix)
         return phase_matrix
 
@@ -426,7 +467,7 @@ class PhasesSidePeakSuppressionEstimator(PhasesEstimator):
                     if not self.first_order_only:
                         phase_matrix[(r, n, tuple(-v for v in m))] = np.exp(-1j * x_opt[n, h])
 
-        if self.first_order_only:
+        if self._linear:
             phase_matrix = self._compute_full_phase_matrix_from_first_order_phases(phase_matrix)
         return phase_matrix
 
@@ -487,7 +528,7 @@ class PhasesWeakObjectRegressionEstimator(PhasesEstimator):
 
     def _used_orders(self, r: int, orders: list, zero: tuple) -> list:
         if not self.first_order_only:
-            return list(orders)
+            return [m for m in orders if (r, m) not in self._ignored]
         used = {zero}
         for (r_, m) in self._m:
             if r_ == r and m != zero:
@@ -521,6 +562,7 @@ class PhasesWeakObjectRegressionEstimator(PhasesEstimator):
         Returns {(a, b, m, m'): flat pixel indices (or mask)}; the centre d and the competing copies are stored in self._region_info."""
         orders, k, zero = self._order_vectors(r, refined_wavevectors)
         used = self._used_orders(r, orders, zero)
+        present = [m for m in orders if (r, m) not in self._ignored]           # copies that compete in the regions: ignored orders are not part of the estimate
         freqs = self.optical_system.otf_frequencies
         Q = np.stack(np.meshgrid(*[2 * np.pi * np.asarray(f, dtype=float) for f in freqs], indexing='ij'), axis=-1)
         q2 = np.sum(Q ** 2, axis=-1)
@@ -536,18 +578,18 @@ class PhasesWeakObjectRegressionEstimator(PhasesEstimator):
                 if tuple(sorted((neg(a), neg(b)))) in seen:
                     continue
                 seen.add(key)
-                pts_a = {m: k[m] - k[a] for m in orders}
-                pts_b = {m: k[m] - k[b] for m in orders}
+                pts_a = {m: k[m] - k[a] for m in present}
+                pts_b = {m: k[m] - k[b] for m in present}
                 every = list(pts_a.values()) + list(pts_b.values())
                 if self.shared_copies:
-                    candidates = [(m, mp) for m in orders for mp in orders if np.linalg.norm(pts_a[m] - pts_b[mp]) <= tol]
+                    candidates = [(m, mp) for m in present for mp in present if np.linalg.norm(pts_a[m] - pts_b[mp]) <= tol]
                 else:
                     candidates = [(a, b)]
                 for (m, mp) in candidates:
                     d = pts_a[m]
                     comps, ratios = [], []
                     # competing copies: (position, amplitude of its order, amplitude of the central copy it competes with)
-                    entries = [(pts_a[n], n, m) for n in orders if n != m] + [(pts_b[n], n, mp) for n in orders if n != mp]
+                    entries = [(pts_a[n], n, m) for n in present if n != m] + [(pts_b[n], n, mp) for n in present if n != mp]
                     for c, n, centre in entries:
                         if np.linalg.norm(c - d) <= tol:
                             continue
@@ -570,7 +612,7 @@ class PhasesWeakObjectRegressionEstimator(PhasesEstimator):
     # --------------------------------------------------------------- parametrisation
     def _parametrisation(self, r: int, orders: list, zero: tuple):
         """A[m] such that phi_{n,m} = A[m] . x_n ; returns (A, P)."""
-        if self.first_order_only:
+        if self._linear:
             nd = self.illumination.find_non_degenerate_dimensions()
             A = {m: np.array([m[i] for i in nd], dtype=float) for m in orders}
             return A, len(nd)
@@ -929,16 +971,17 @@ class PhasesZeroOrderSubtractionEstimator(PhasesWeakObjectRegressionEstimator):
                  dynamic_amplitudes (False: unit modulus in the phase matrix; True: the estimated moduli |p_j| / |p_0| of the measured orders, other orders 1).
     Needs about 100 pixels beyond the OTF support to measure the noise nu; without them the signal/noise gate and the noise subtraction are skipped.
     """
+    _resolves_sublattice = True
     otf_threshold = None          # H(q) / max H of the used pixels: None -> 1e-3 (2D SIM), 1e-5 (3D SIM)
     mode = 'regression'           # 'regression' | 'histogram'
     n_strongest = 100             # number of pixels (per order) that enter the estimate; fewer if the region has fewer
-    SSNRc = 0.1                   # pixels with amplitude signal / noise below this are not used
+    SSNRc = 1.0                   # pixels with amplitude signal / noise below this are not used
     angle_bin_deg = 1.0           # histogram bin of the angle [deg] (estimate and plots)
     bootstrap = 20                # resamplings of the pixels for the uncertainty of Delta_j (debug output)
-    peak_radius = 6.0             # pixels around the centre k_m of an order that are used [pixels of the spectrum]; None / 0: the whole region of the order
+    peak_radius = 4.0             # pixels around the centre k_m of an order that are used [pixels of the spectrum]; None / 0: the whole region of the order
     reweight_iterations = 5       # passes that down-weight pixels whose D is not along d (leakage of the neighbouring orders); 0: weights = energy only
     normalise_frames = True       # equalise the zero orders of the frames
-    dynamic_amplitudes = True    # True: the modulus ratio |p_j| / |p_0| of every measured order enters the returned phase matrix (|c_{n,m}|, frame 0: 1) and the separation of the orders
+    dynamic_amplitudes = False    # True: the modulus ratio |p_j| / |p_0| of every measured order enters the returned phase matrix (|c_{n,m}|, frame 0: 1) and the separation of the orders
 
     def estimate_phase_matrix(self, stack, refined_wavevectors):
         mt = self.illumination.Mt
@@ -994,7 +1037,8 @@ class PhasesZeroOrderSubtractionEstimator(PhasesWeakObjectRegressionEstimator):
             frames = [stack[r, n] * window for n in range(mt)]
             spectra = [wrapped_fftn(f).ravel() for f in frames]
             # ---- 0. equal zero orders: scale every frame to frame 0 (spectrum at |q| < a quarter of the shortest pattern vector)
-            low = q2.ravel() < 0.25 ** 2 * min(float(np.sum(k[m] ** 2)) for m in all_half)
+            kept = [m for m in all_half if (r, m) not in self._ignored]                           # orders that are not ignored (all half orders, or the first orders only)
+            low = q2.ravel() < 0.25 ** 2 * min(float(np.sum(k[m] ** 2)) for m in kept)
             scale = np.array([np.sum(np.real(np.conj(s[low]) * spectra[0][low])) / np.sum(np.abs(s[low]) ** 2) for s in spectra]) if self.normalise_frames else np.ones(mt)
             spectra = [scale[n] * spectra[n] for n in range(mt)]; frames = [scale[n] * frames[n] for n in range(mt)]
             spec_all = np.array(spectra)                                                           # (mt, npix)
@@ -1007,19 +1051,12 @@ class PhasesZeroOrderSubtractionEstimator(PhasesWeakObjectRegressionEstimator):
                 print(f"r = {r}: frame scale factors (zero orders equalised): " + ", ".join(f"{v:.4f}" for v in scale))
                 if nu == 0:
                     print(f"r = {r}: fewer than 100 pixels beyond the OTF support, the noise is unknown: no SSNRc gate, no noise subtraction")
-            # columns of the mixing matrix of the frames  E_n = sum_c M[n, c] G_c: zero order, +orders, -orders
             akey = lambda m_: tuple(np.round(A[m_], 9))
-            keys = []
-            for m in all_half:
-                if akey(m) not in keys:
-                    keys.append(akey(m))
-            cols = ['zero'] + [('+', kk) for kk in keys] + [('-', kk) for kk in keys]
-            Aall = np.array([np.zeros(P)] + [np.array(kk) for kk in keys] + [-np.array(kk) for kk in keys])
             ones = np.ones(mt)
             Dhat, wts, Rho = {}, {}, {}
             for m in half:
                 # ---- 1. the strongest pixels around the centre of the order
-                comps = [k[mp] for mp in orders if mp not in (zero, m)]
+                comps = [k[mp] for mp in orders if mp not in (zero, m) and (r, mp) not in self._ignored]
                 region = ((otf_abs > thr) & self.region_mask(Q, q2, k[m], comps, 1.0)).ravel()
                 if self.peak_radius:                                              # only the pixels around the exact centre k_m: the object spectrum is largest there, so one order dominates
                     region &= (np.sum((Q - k[m]) ** 2, axis=-1) <= (self.peak_radius * 2 * np.pi * abs(freqs[0][1] - freqs[0][0])) ** 2).ravel()
@@ -1095,7 +1132,7 @@ class PhasesZeroOrderSubtractionEstimator(PhasesWeakObjectRegressionEstimator):
                             plt.show()
             A_all = np.array([A[m] for m in all_half]); A_obs = np.array([A[m] for m in half])
             if np.linalg.matrix_rank(A_obs) < np.linalg.matrix_rank(A_all):
-                raise RuntimeError(f"zero order subtraction, rotation r = {r}: the measured orders do not determine all phases (set first_order_phases=False to measure every order)")
+                raise RuntimeError(f"zero order subtraction, rotation r = {r}: the measured orders do not determine all phases (use first_order_phases=False and fewer ignore_orders to measure more orders)")
             # ---- base phases x_n of the frames: exp(i Delta_{n,m}) = exp(i A[m] . x_n), weighted by the signal of the order
             w_obs = np.array([wts[m] for m in half]); w_obs = w_obs / w_obs.max()
             Dmat = np.stack([Dhat[m] for m in half], axis=1)                    # (n1, n_obs)
@@ -1107,32 +1144,39 @@ class PhasesZeroOrderSubtractionEstimator(PhasesWeakObjectRegressionEstimator):
             pred = np.exp(1j * (cand_x @ A_obs.T)); sw = np.sqrt(w_obs)
             for n in range(1, mt):
                 obs_n = np.exp(1j * Dmat[n - 1])
-                x0 = cand_x[np.argmin(np.sum(w_obs[None, :] * np.abs(pred - obs_n[None, :]) ** 2, axis=1))]
+                cost = np.sum(w_obs[None, :] * np.abs(pred - obs_n[None, :]) ** 2, axis=1)
+                ties = np.flatnonzero(cost <= cost.min() + 1e-9)             # candidates with identical predictions (they differ by a lattice vector, e.g. pi if only second harmonics are measured)
+                guess = X[n - 1]                                                     # continuity of the base phases along the frames decides (steps smaller than pi / lattice index)
+                x0 = cand_x[ties[np.argmin(np.sum(np.angle(np.exp(1j * (cand_x[ties] - guess))) ** 2, axis=1))]]
                 f = lambda x: np.concatenate([(sw * (np.exp(1j * (A_obs @ x)) - obs_n)).real, (sw * (np.exp(1j * (A_obs @ x)) - obs_n)).imag])
                 X[n] = scipy.optimize.least_squares(f, x0).x
-            # ---- separate ALL orders (their phases are known: A[m] . x_n)
-            rho_k = np.ones((mt, len(keys)))                                      # modulus ratio |p_j| / |p_0| of the measured orders, one column per mixing column (average if shared)
-            if self.dynamic_amplitudes:
-                for c, kk in enumerate(keys):
-                    own = [Rho[m_] for m_ in half if akey(m_) == kk]
-                    if own:
-                        rho_k[:, c] = np.r_[1.0, np.mean(own, axis=0)]
-            M = np.concatenate([np.ones((mt, 1)), rho_k, rho_k], axis=1) * np.exp(1j * (X @ Aall.T))       # E_n = sum_c M[n, c] G_c, G_c = the order in frame 0
-            U = np.linalg.pinv(M, rcond=0.02)
-            Gc = U @ spec_all                                                    # (n_columns, npix): separated orders G_c(q)
-            G0 = Gc[0]
-            Zs = {}
-            for m in all_half:
-                Bm = sum(U[cols.index(('+', akey(m))), n] * self._demodulate(frames[n], k[m]).ravel() for n in range(mt))
-                shifted_otf = self._shifted_otf(otf_abs, k[m], freqs).ravel()
-                msk = (otf_abs.ravel() > thr) & (shifted_otf > thr)
-                rivals = [k[mp] - k[m] for mp in all_half if mp != m and akey(mp) == akey(m)]
-                if rivals:                  # copies sharing a mixing column (3D data with separate axial copies): stay where the centre dominates
-                    msk = msk & self.region_mask(Q, q2, np.zeros(Q.shape[-1]), rivals, 0.5).ravel()
-                Zs[m] = np.sum(np.conj(G0[msk]) * Bm[msk])
+            # ---- separate the zero order and the orders `used` from the frames (their phases are known: A[m] . x_n), correlation Z_m of every order with the zero order
+            def separate(used):
+                keys = list(dict.fromkeys(akey(m_) for m_ in used))                   # columns of the mixing matrix  E_n = sum_c M[n, c] G_c: zero order, +orders, -orders
+                Aall = np.array([np.zeros(P)] + [np.array(kk) for kk in keys] + [-np.array(kk) for kk in keys])
+                rho_k = np.ones((mt, len(keys)))                                  # modulus ratio |p_j| / |p_0| of the measured orders, one column per mixing column (average if shared)
+                if self.dynamic_amplitudes:
+                    for c, kk in enumerate(keys):
+                        own = [Rho[m_] for m_ in half if akey(m_) == kk]
+                        if own:
+                            rho_k[:, c] = np.r_[1.0, np.mean(own, axis=0)]
+                M = np.concatenate([np.ones((mt, 1)), rho_k, rho_k], axis=1) * np.exp(1j * (X @ Aall.T))
+                U = np.linalg.pinv(M, rcond=0.02)
+                G0 = (U @ spec_all)[0]
+                Zs = {}
+                for m in used:
+                    Bm = sum(U[1 + keys.index(akey(m)), n] * self._demodulate(frames[n], k[m]).ravel() for n in range(mt))
+                    shifted_otf = self._shifted_otf(otf_abs, k[m], freqs).ravel()
+                    msk = (otf_abs.ravel() > thr) & (shifted_otf > thr)
+                    rivals = [k[mp] - k[m] for mp in used if mp != m and akey(mp) == akey(m)]
+                    if rivals:                  # copies sharing a mixing column (3D data with separate axial copies): stay where the centre dominates
+                        msk = msk & self.region_mask(Q, q2, np.zeros(Q.shape[-1]), rivals, 0.5).ravel()
+                    Zs[m] = np.sum(np.conj(G0[msk]) * Bm[msk])
+                return Zs, rho_k, keys
+            Zs, rho_k, keys = separate(kept)
             self.order_correlations = dict(Zs)
-            # ---- offset of the pattern with respect to the object
-            A_z = np.array([A[m] for m in all_half]); Zv = np.array([Zs[m] for m in all_half])
+            # ---- offset of the pattern with respect to the object, from the orders that are not ignored
+            A_z = np.array([A[m] for m in kept]); Zv = np.array([Zs[m] for m in kept])
             if npar_z := int(np.sum(np.any(np.abs(A_z) > 0, axis=0))):
                 used_z = np.any(np.abs(A_z) > 0, axis=0)
                 if npar_z <= 3:
@@ -1144,20 +1188,27 @@ class PhasesZeroOrderSubtractionEstimator(PhasesWeakObjectRegressionEstimator):
                         cu[0, h] = -np.angle(Zv[rows[0]]) * np.sign(A_z[rows[0], col])
                 cz = np.zeros((len(cu), P)); cz[:, used_z] = cu
                 sc = -np.sum(np.real(Zv[None, :] * np.exp(1j * (cz @ A_z.T))), axis=1)
-                offset = scipy.optimize.minimize(lambda dl: -np.sum(np.real(Zv * np.exp(1j * (A_z @ dl)))), cz[np.argmin(sc)], method='Nelder-Mead',
+                start = np.argmin(sc)
+                if len(kept) < len(all_half):         # the kept orders fix the offset up to a lattice vector (equal scores): the ignored orders only choose among these candidates
+                    ign = [m for m in all_half if m not in kept]
+                    Zi = separate(all_half)[0]
+                    ties = np.flatnonzero(sc <= sc.min() + 1e-9 * abs(sc.min()))
+                    start = ties[np.argmin(-np.sum(np.real(np.array([Zi[m] for m in ign])[None, :] * np.exp(1j * (cz[ties] @ np.array([A[m] for m in ign]).T))), axis=1))]
+                offset = scipy.optimize.minimize(lambda dl: -np.sum(np.real(Zv * np.exp(1j * (A_z @ dl)))), cz[start], method='Nelder-Mead',
                                                  options=dict(xatol=1e-9, fatol=1e-14)).x
             else:
                 offset = np.zeros(P)
             Xf = X - offset[None, :]
             if self.debug_info_level:
-                labels = [f"beta_{i + 1}" for i in range(int(np.sum(used_par)))] if self.first_order_only else [label(m) for m in sorted(m for (r_, m) in self._m if r_ == r and m != zero)]
+                labels = [f"beta_{i + 1}" for i in range(int(np.sum(used_par)))] if self._linear else [label(m) for m in sorted(m for (r_, m) in self._m if r_ == r and m != zero)]
                 if len(half) > npar:                                                          # more measured orders than phase parameters: how well do they agree?
                     resid = np.angle(np.exp(1j * (Dmat - X[1:] @ A_obs.T)))
                     print(f"r = {r}: measured Delta_j minus base phase model, rms per order {', '.join(label(m_) for m_ in half)} [deg]: " + ", ".join(f"{v:.2f}" for v in deg(np.sqrt(np.mean(resid ** 2, axis=0)))))
                 print(f"r = {r}: offset delta of the pattern w.r.t. the object [deg] ({', '.join(labels)}): " + ", ".join(f"{v:.1f}" for v in deg(offset)))
             for n in range(mt):
                 for m in orders:
-                    rho = rho_k[n, keys.index(akey(m if m in all_half else tuple(-v for v in m)))] if m != zero else 1.0       # 1 unless dynamic_amplitudes
+                    ak = akey(m if m in all_half else tuple(-v for v in m))
+                    rho = rho_k[n, keys.index(ak)] if m != zero and ak in keys else 1.0       # 1 unless dynamic_amplitudes (and for ignored orders)
                     phase_matrix[(r, n, m)] = rho * np.exp(1j * sign * float(A[m] @ Xf[n])) if m != zero else 1.0 + 0.0j
         return phase_matrix
 

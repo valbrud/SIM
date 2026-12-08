@@ -24,7 +24,7 @@ from Reconstructor import ReconstructorFourierDomain3D, ReconstructorSpatialDoma
 from config.BFPConfigurations import BFPConfiguration
 from WienerFiltering import filter_true_wiener_sim
 from SSNRCalculator import SSNRSIM2D, SSNRWidefield2D, SSNRSIM3D
-from Apodization import TriangularApodizationSIM3D, AutocorrelationApodizationISM, AutocorrelationApodizationWidefield
+from Apodization import TriangularApodizationSIM3D, AutocorrelationApodizationISMpSIM3D, AutocorrelationApodizationWidefield
 import utils, hpc_utils
 from resolution_measures import frc_one_image
 from reconstructions.read_omx_otf import read_otf
@@ -34,8 +34,8 @@ from matplotlib.colors import LinearSegmentedColormap
 black_green = LinearSegmentedColormap.from_list("black_green", ["black", "#00ff00"])
 
 Nl = 256
-Na = 51
-wavelength = 525
+Na = 41
+wavelength = 442
 px_scaled = 82
 dx = px_scaled / wavelength
 dz = 125 / wavelength
@@ -43,11 +43,10 @@ dz = 125 / wavelength
 NA = 1.42
 nmedium = 1.512
 nsample = 1.47
-
 alpha = np.arcsin(NA / nmedium)
 
 fx_cutoff = 2 * NA 
-fz_cutoff = nmedium * (1 - np.cos(alpha)) 
+fz_cutoff = nsample - np.sqrt(nsample**2 - NA**2)
 
 rmax = Nl//2 * dx
 zmax = Na//2 * dz
@@ -61,6 +60,7 @@ z = np.linspace(-zmax, zmax, Na, endpoint = Na%2)
 fx = np.fft.fftfreq(Nl, d=dx)
 fy = np.fft.fftfreq(Nl, d=dx)
 fz = np.fft.fftfreq(Na, d=dz)
+
 
 psf = read_otf(current_dir + '/OTF/FITC_514_60xOil-RT_20160222_03.tiff', [x, y, z], (dx, dz), band = 0, wavelength=wavelength)
 # _, _, slider = utils.imshow3D(psf, axis='x', vmin=0, vmax=np.amax(psf), cmap='gray')
@@ -110,6 +110,12 @@ frc1 = frc_one_image(
 # plt.show()
 optical_system3D = System4f3D(alpha = alpha, refractive_index_sample=nmedium, refractive_index_medium=nmedium, high_NA=True, vectorial=True)
 optical_system3D.compute_psf_and_otf((psf_size3d, (Nl, Nl, Na)))
+fig, ax = plt.subplots(1, 2)
+ax[0].imshow((optical_system3D.psf[:, Nl//2, :]).T, cmap='gray', origin='lower')
+ax[0].set_title('Optical system PSF (max projection)')
+ax[1].imshow((psf.real[:, Nl//2, :]).T, cmap='gray', origin='lower')
+ax[1].set_title('OTF-based PSF')
+# plt.show()
 optical_system3D.psf=psf
 ideal_otf = AutocorrelationApodizationWidefield(optical_system3D).apodization_function
 otf_filtered = np.where(np.abs(ideal_otf) > 10**-6, optical_system3D._otf, 0)
@@ -117,12 +123,7 @@ optical_system3D.otf = otf_filtered
 # fig, ax, slider = utils.imshow3D(np.log1p(10**4 * np.abs(optical_system3D._otf)), axis='x', vmin=0, vmax=np.log1p(10**4), cmap='gray')
 # plt.show()
 
-# fig, ax = plt.subplots(1, 2)
-# ax[0].imshow((optical_system3D.psf[:, Nl//2, :]).T, cmap='gray', origin='lower')
-# ax[0].set_title('Optical system PSF (max projection)')
-# ax[1].imshow((psf.real[:, Nl//2, :]).T, cmap='gray', origin='lower')
-# ax[1].set_title('OTF-based PSF')
-# plt.show()
+
 
 optical_system = System4f2D(alpha = alpha, refractive_index=nmedium, high_NA=True, vectorial=True)
 optical_system.compute_psf_and_otf((psf_size, Nl))
@@ -145,7 +146,7 @@ if os.path.exists(illumination_file) and not FORCE_RECOMPUTE:
 else:
     print("Estimating illumination pattern")
     illumination = configurations.get_2_oblique_s_waves_and_s_normal(
-    alpha-0.2, 
+    alpha-0.4, 
     1, 1,
     Mr=3,
     Mt=5, 
@@ -166,14 +167,15 @@ else:
         zooming_factor=100, 
         max_iterations=2, 
         debug_info_level=1, 
-        phase_debug_info_level = 2, 
-        modulation_debug_info_level = 2, 
+        modulation_debug_info_level = 1, 
         first_order_peaks=False, 
         first_order_phases=True,
         correct_peak_position=False, 
-        treat_composite_orders_separately_for_modulation=True, 
         assume_uniform_shifts=False,
-        enforce_unitary=False
+        enforce_unitary=False,
+        n_strongest=5000, 
+        
+        SSNRc=0.1
     )
 
     illumination = pattern_estimator.estimate_illumination_parameters(
@@ -201,7 +203,7 @@ else:
 # print("Estimated modulations:", modulations)
 # illumination.update_amplitudes(modulations, from_projected=False)
 # # illumination.save(illumination_file)
-quit()
+# quit()
 # illumination.estimate_modulation_coefficients(stack, psf, optical_system3D.x_grid, method='peak_height_ratio', update=True)
 # print("Estimated modulation coefficients:", illumination.get_all_apmlitudes())
 # for key, harmonic in illumination.harmonics.items():
@@ -260,7 +262,7 @@ slider = utils.wrap_axes3d(
     reconstructed_fourier],
     axis='z',
 )
-# plt.show()
+plt.show()
 
 # fig, ax, slider = utils.imshow3D(reconstructed)
 # plt.show()
@@ -288,57 +290,24 @@ pickle.dump(filtered_ft, open(current_dir + '/filtered_ft_dense.pkl', 'wb'))
 filtered = hpc_utils.wrapped_ifftn(filtered_ft).real
 # fig, ax, slider = utils.imshow3D(np.log1p(10**8 * np.abs(ssnr)), cmap=black_green, axis='x', vmin=0, vmax=np.log1p(10**8 * np.abs(ssnr).max()))
 # plt.show()
-quit()
-cut_off_lateral = ssnr_calculator.compute_cut_off_lateral()
-cut_off_axial = ssnr_calculator.compute_cut_off_axial()
 
-# Solve, in radians, for alpha1 and alpha2 from
-#   nmedium * (1 - cos(alpha1) + 1 - cos(alpha2)) = cut_off_axial
-#   2 * nmedium * (sin(alpha1) + sin(alpha2)) = cut_off_axial.
-# The equations are symmetric, so the two returned angles can be swapped.
-c = float(cut_off_axial) / nmedium
-print("Cut-off lateral / axial", cut_off_lateral, cut_off_axial)
-if not 0 < c < 2:
-    raise ValueError(f"No real solution for cut_off_axial / nmedium = {c}")
+# apodization_triangular = TriangularApodizationSIM3D(optical_system3D, illumination, Ndense=101)
+apodization_autocorrelation = AutocorrelationApodizationISMpSIM3D(optical_system3D, ssnr_calculator.compute_cut_off_lateral(), ssnr_calculator.compute_cut_off_axial())
 
-half_sum = np.arctan2(c, 2 * (2 - c))
-cos_half_difference = c / (4 * np.sin(half_sum))
-if not -1 <= cos_half_difference <= 1:
-    raise ValueError("No real alpha1/alpha2 solution for the requested cutoff")
-
-half_difference = np.arccos(cos_half_difference)
-alpha1 = half_sum + half_difference
-alpha2 = half_sum - half_difference
-
-print(
-    "alpha1, alpha2 = "
-    f"{alpha1:.6g}, {alpha2:.6g} rad; "
-    f"{np.degrees(alpha1):.6g}, "
-    f"{np.degrees(alpha2):.6g} deg"
-)
-if min(alpha1, alpha2) < 0:
-    print("Warning: the equations have no solution with both angles non-negative.")
-
-optical_system_excitation_spurious = System4f3D(alpha1, nmedium * 1.15, nmedium * 1.15)
-optical_system_detection_spurious = System4f3D(alpha2, nmedium * 1.15, nmedium * 1.15)
-
-apodization_triangular = TriangularApodizationSIM3D(optical_system3D, illumination, Ndense=101)
-apodization_autocorrelation = AutocorrelationApodizationISM(optical_system_excitation_spurious, optical_system_detection_spurious)
-
-apodized_triangular_ft = apodization_triangular.apodization_function * filtered_ft
-apodized_triangular = hpc_utils.wrapped_ifftn(apodized_triangular_ft).real
+# apodized_triangular_ft = apodization_triangular.apodization_function * filtered_ft
+# apodized_triangular = hpc_utils.wrapped_ifftn(apodized_triangular_ft).real
 
 apodized_autocorrelation_ft = apodization_autocorrelation.apodization_function * filtered_ft
 apodized_autocorrelation = hpc_utils.wrapped_ifftn(apodized_autocorrelation_ft).real
 
-fig, ax = plt.subplots(1, 2)
-ax[0].imshow(apodized_triangular[:, :, apodized_triangular.shape[2] // 2], cmap='gray', origin='lower', vmin=apodized_triangular.min(), vmax=apodized_triangular.max())
-ax[1].imshow(apodized_autocorrelation[:, :, apodized_autocorrelation.shape[2] // 2], cmap='gray', origin='lower', vmin=apodized_autocorrelation.min(), vmax=apodized_autocorrelation.max())
+fig, ax = plt.subplots(1, 1)
+# ax[0].imshow(apodized_triangular[:, :, apodized_triangular.shape[2] // 2], cmap='gray', origin='lower', vmin=apodized_triangular.min(), vmax=apodized_triangular.max())
+ax.imshow(apodized_autocorrelation[:, :, apodized_autocorrelation.shape[2] // 2], cmap='gray', origin='lower', vmin=apodized_autocorrelation.min(), vmax=apodized_autocorrelation.max())
 
 slider_apodized = utils.wrap_axes3d(
     ax,
      [
-      apodized_triangular, 
+      # apodized_triangular, 
       apodized_autocorrelation
      ],
     axis='z',

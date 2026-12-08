@@ -74,15 +74,71 @@ def filter_flat_noise_sim(image_ft, ssnr_calculator):
     filtered = image_ft / (ssnr_calculator.dj + w)
     return filtered, w, None
 
+
+def _sectorial_ring_averages(array, frequencies, degree_of_symmetry, theta0, axis):
+    lateral_axes = tuple(index for index in range(array.ndim) if array.ndim == 2 or index != axis)
+    lateral_frequencies = tuple(frequencies[index] for index in lateral_axes)
+    slices = array[..., None] if array.ndim == 2 else np.moveaxis(array, axis, -1)
+    sectors = []
+    for sector in range(degree_of_symmetry):
+        start = theta0 + sector * 2 * np.pi / degree_of_symmetry
+        averages = [
+            utils.average_rings2d(
+                slices[..., index],
+                lateral_frequencies,
+                degree_of_symmetry=degree_of_symmetry,
+                theta0=start,
+            )
+            for index in range(slices.shape[-1])
+        ]
+        sectors.append(np.stack(averages, axis=-1))
+    result = np.stack(sectors, axis=-1)
+    return result[:, 0, :] if array.ndim == 2 else result
+
+
+def _expand_sectorial_ring_averages(averages, shape, frequencies, axis, theta0):
+    lateral_axes = tuple(index for index in range(len(shape)) if len(shape) == 2 or index != axis)
+    lateral_frequencies = tuple(frequencies[index] for index in lateral_axes)
+    x, y = np.meshgrid(*lateral_frequencies, indexing='ij')
+    angle = np.mod(np.angle(y + 1j * x) - theta0 + 32 * np.finfo(float).eps, 2 * np.pi)
+    sector_count = averages.shape[-1]
+    # A circular box filter one sector wide linearly blends adjacent sector profiles.
+    position = angle * sector_count / (2 * np.pi) - 0.5
+    lower = np.floor(position).astype(int)
+    fraction = position - lower
+    lower = lower % sector_count
+    upper = (lower + 1) % sector_count
+
+    def expand_plane(profiles):
+        expanded = np.zeros(x.shape, dtype=profiles.dtype)
+        for sector in range(sector_count):
+            radial = utils.expand_ring_averages2d(profiles[:, sector], lateral_frequencies)
+            weight = np.where(lower == sector, 1 - fraction, 0) + np.where(upper == sector, fraction, 0)
+            selected = weight > 0
+            expanded[selected] += radial[selected] * weight[selected]
+        return expanded
+
+    if len(shape) == 2:
+        return expand_plane(averages)
+    expanded = np.stack(
+        [expand_plane(averages[:, index, :]) for index in range(averages.shape[1])],
+        axis=-1,
+    )
+    return np.moveaxis(expanded, -1, axis)
+
+
 def filter_true_wiener_sim(image_ft,
                     ssnr_calculator,
                     vja = None, 
                     dja = None,
                     average='rings',
-                    numeric_noise=10**-8, 
+                    numeric_noise=10**-7,
                     mask = None, 
                     match_high_frequencies=True, 
-                    debug=False):    
+                    debug=False,
+                    degree_of_symmetry=1,
+                    theta0=0.,
+                    axis=2):
     """
     Applies a Winer filtering (deconvolution) procedure with a regularization filter
     set up to ensure the best contrast (True Wiener). In the (realistic) case of the unknown
@@ -95,126 +151,174 @@ def filter_true_wiener_sim(image_ft,
         average (str): The method of averaging the SSNR for the self consistent estimation
         of the (full) ssnr (default option is ring averaging).
         match_high_frequencies (bool): Supplementary option to avoid normalization issues at high frequencies beyond the support region; should match the total signal. 
+        degree_of_symmetry (int): Number of angular sectors estimated independently.
+            Their expanded SSNR profiles are smoothed over one sector width.
+        theta0 (float): Starting angle of the first sector, in radians.
+        axis (int or str): For 3D inputs, the axis normal to the planes being averaged.
 
     Returns:
-        np.ndarray: The filtered image.
+        tuple: Filtered Fourier image, regularization, and real full-size estimated SSNR.
     """
-    if image_ft.ndim != ssnr_calculator.dj.ndim:
+    if image_ft.ndim != ssnr_calculator.dj.ndim or image_ft.shape != ssnr_calculator.dj.shape:
         raise ValueError("The image and SSNR calculator dimensions do not match.")
+    if image_ft.ndim not in (2, 3):
+        raise ValueError("The image and SSNR calculator must be 2D or 3D.")
+    if isinstance(axis, str):
+        axis_aliases = {"x": 0, "y": 1, "z": 2}
+        if axis not in axis_aliases:
+            raise ValueError("axis string must be 'x', 'y', or 'z'.")
+        axis = axis_aliases[axis]
+    if image_ft.ndim == 3 and axis not in (0, 1, 2):
+        raise ValueError("axis must be 0, 1, or 2 (or 'x', 'y', 'z') for 3D inputs.")
+    if not isinstance(degree_of_symmetry, (int, np.integer)) or degree_of_symmetry <= 0:
+        raise ValueError("degree_of_symmetry must be a positive integer.")
+    if average not in ("rings", "surface_levels"):
+        raise AttributeError(f"Unknown method of averaging {average}")
 
     center = np.array(image_ft.shape)//2
-    # print(image_ft[*center])
-    # print(ssnr_calculator.dj[*center])
-    f0 = image_ft[*center] / ssnr_calculator.dj[*center]
+    center_dj = ssnr_calculator.dj[*center]
+    f0 = image_ft[*center] / center_dj if np.abs(center_dj) > numeric_noise else 0.0
     print("f0:", f0)
     obj2 = np.abs(image_ft) ** 2
 
-    find_levels = utils.find_decreasing_surface_levels3d if image_ft.ndim == 3 else utils.find_decreasing_surface_levels2d
-    average_rings = utils.average_rings3d if image_ft.ndim == 3 else utils.average_rings2d
-    expand_ring_averages = utils.expand_ring_averages3d if image_ft.ndim == 3 else utils.expand_ring_averages2d
-    
-    if average == "surface_levels":
+    if vja is not None and vja.shape != image_ft.shape:
+        raise ValueError("vja must have the same shape as image_ft.")
+    if dja is not None and dja.shape != image_ft.shape:
+        raise ValueError("dja must have the same shape as image_ft.")
+
+    if average == "rings":
+        frequencies = ssnr_calculator.optical_system.otf_frequencies
+        obj2ra = _sectorial_ring_averages(
+            obj2, frequencies, degree_of_symmetry, theta0, axis
+        )
+        djra = _sectorial_ring_averages(
+            ssnr_calculator.dj if dja is None else dja,
+            frequencies, degree_of_symmetry, theta0, axis,
+        )
+        vjra = _sectorial_ring_averages(
+            ssnr_calculator.vj if vja is None else vja,
+            frequencies, degree_of_symmetry, theta0, axis,
+        )
+
+        def expand_averages(averages):
+            return _expand_sectorial_ring_averages(
+                averages, image_ft.shape, frequencies, axis, theta0
+            )
+    else:
+        find_levels = (
+            utils.find_decreasing_surface_levels3d
+            if image_ft.ndim == 3
+            else utils.find_decreasing_surface_levels2d
+        )
         if mask is None:
             mask = find_levels(np.copy(ssnr_calculator.dj), direction=0)
-        obj2a = utils.average_mask(obj2, mask)
-    elif average == "rings":
-        obj2ra = average_rings(obj2, ssnr_calculator.optical_system.otf_frequencies)
-        obj2a = expand_ring_averages(obj2ra, ssnr_calculator.optical_system.otf_frequencies)
-    else:
-        raise AttributeError(f"Unknown method of averaging {average}")
-    
-    if vja is None or dja is None:
-        if average == "surface_levels":
-            dja = utils.average_mask(np.copy(ssnr_calculator.dj), mask)
-            vja = utils.average_mask(np.copy(ssnr_calculator.vj), mask)
+        if mask.shape != image_ft.shape:
+            raise ValueError("mask must have the same shape as image_ft.")
 
-        elif average == "rings":
-            djra = average_rings(np.copy(ssnr_calculator.dj), ssnr_calculator.optical_system.otf_frequencies)
-            vjra = average_rings(np.copy(ssnr_calculator.vj), ssnr_calculator.optical_system.otf_frequencies)
-            dja = expand_ring_averages(djra, ssnr_calculator.optical_system.otf_frequencies)
-            vja = expand_ring_averages(vjra, ssnr_calculator.optical_system.otf_frequencies)
-    
+        obj2ra = utils.average_mask(obj2, mask, shape="reduced")
+        djra = utils.average_mask(
+            ssnr_calculator.dj if dja is None else dja, mask, shape="reduced"
+        )
+        vjra = utils.average_mask(
+            ssnr_calculator.vj if vja is None else vja, mask, shape="reduced"
+        )
 
-    # print('total_counts', f0)
-    noise_power = vja * np.abs(f0) + image_ft.size * ssnr_calculator.readout_noise_variance**2 * dja
-    noise_power_ra = vjra * np.abs(f0) + image_ft.size * ssnr_calculator.readout_noise_variance**2 * djra
-    mask = np.abs(djra) < numeric_noise
-    mask_size = np.sum(mask, axis=(0,))
-    edge = np.min(mask_size)
-    edge_mask = np.zeros_like(mask)
-    if edge_mask.ndim == 2:
-        edge_mask[-edge:, :] = 1
-    elif edge_mask.ndim == 1:
-        edge_mask[-edge:] = 1
-    mask *= edge_mask
-    # print(mask.shape)
-    # plt.imshow(np.where(mask, 1, 0).T, origin='lower', vmin=0, vmax=1)
-    # plt.show()
+        def expand_averages(averages):
+            expanded = np.zeros(mask.shape, dtype=averages.dtype)
+            valid = (mask >= 0) & (mask < averages.size)
+            expanded[valid] = averages[mask[valid]]
+            return expanded
 
-    # plt.plot(mask)
-    # plt.show()
-    # if noise_power_ra.ndim == 1:
-    #     signal_power_ra = utils.comparative_watershed_filter(np.abs((obj2ra - noise_power_ra )), noise_power_ra)
-    # else:
-    #     signal_power_ra = np.zeros(noise_power_ra.shape)
-    #     for i in range(noise_power_ra.shape[1]):
-    #         signal_power_ra[:, i] = utils.comparative_watershed_filter(np.abs((obj2ra[:, i] - noise_power_ra[:, i])), noise_power_ra[:, i])
+    noise_power_ra = (
+        vjra * np.abs(f0)
+        + image_ft.size * ssnr_calculator.readout_noise_variance**2 * djra
+    )
+    unsupported_mask = np.abs(djra) < numeric_noise
+    mask_size = np.sum(unsupported_mask, axis=0)
+    edge = min(np.min(mask_size), 30)
+    edge_mask = np.zeros_like(unsupported_mask)
+    edge_mask[-edge:] = 1
+    edge_mask = edge_mask.astype(bool) & unsupported_mask
+    if debug:
+        print("edge", edge)
 
     if match_high_frequencies:
-        Cn = np.sum(np.where(mask, obj2ra / noise_power_ra, 0), axis=(0, )).real / np.sum(mask, axis=(0, ))
-        # print("Mask size", np.sum(mask, axis=(0,)))
-        # print("Normalization Cn:", Cn)
-        # plt.plot(Cn)
-        # plt.show()
-        # Cn = np.mean(np.where(mask, obj2ra / noise_power_ra, 0), axis=(0, )).real
-        print(Cn)
-        obj2ra /= Cn
-        # image_ft /= Cn
-        # dja /= Cn
+        usable = edge_mask & np.isfinite(obj2ra) & np.isfinite(noise_power_ra) & (np.abs(noise_power_ra) > 0)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            ratios = np.divide(obj2ra, noise_power_ra, out=np.zeros_like(noise_power_ra), where=usable)
+            counts = np.sum(usable, axis=0)
+            Cn = np.divide(
+                np.sum(ratios, axis=0).real,
+                counts,
+                out=np.full(np.shape(counts), np.nan),
+                where=counts > 0,
+            )
+        valid_cn = Cn[np.isfinite(Cn) & (Cn > 0)]
+        if valid_cn.size:
+            normalization = np.mean(valid_cn)
+            if debug:
+                print("high-frequency normalization:", normalization)
+            obj2ra /= normalization
+        else:
+            import warnings
+            warnings.warn("Cannot match high frequencies: no usable noise-only samples.", RuntimeWarning)
 
-    signal_power_ra = np.where(np.abs(obj2ra) > np.abs(noise_power_ra), np.abs((obj2ra - noise_power_ra)), 0)
+    signal_power_ra = np.where(
+        np.abs(obj2ra) > np.abs(noise_power_ra),
+        np.abs(obj2ra - noise_power_ra),
+        0,
+    )
+    ssnr_ra = np.nan_to_num((signal_power_ra / (noise_power_ra + 10 * numeric_noise)).real)
+    ssnr = expand_averages(ssnr_ra)
 
-    # plt.plot(np.log1p(np.abs(obj2ra.real)))
-    # plt.show()
-    ssnr_ra = signal_power_ra / (noise_power_ra + 10 * numeric_noise)
-    ssnr_ra = np.nan_to_num(ssnr_ra)
-    # ssnr_ra = np.where(signal_power_ra, numeric_noise, ssnr_ra)
-    # plt.plot(ssnr_ra)
-    # plt.show()
-    ssnr = expand_ring_averages(ssnr_ra, ssnr_calculator.optical_system.otf_frequencies)
-
-    if image_ft.ndim == 3 and debug:
+    if debug:
         fig, ax = plt.subplots(1, 2, figsize=(10,5))
-        ax[0].plot(np.log1p((np.abs(obj2ra)))[:, obj2ra.shape[1]//2], label='total power')
-        ax[0].plot(np.log1p((noise_power_ra).real)[:, obj2ra.shape[1]//2], label='noise power') 
+        if image_ft.ndim == 3 and average == "rings":
+            central_slice = obj2ra.shape[1] // 2
+            total_power = obj2ra[:, central_slice, :]
+            noise_power = noise_power_ra[:, central_slice, :]
+            ssnr_slice = ssnr_ra[:, central_slice, :]
+        else:
+            total_power = obj2ra
+            noise_power = noise_power_ra
+            ssnr_slice = ssnr_ra
+        if average == "rings":
+            plane_axes = [index for index in range(image_ft.ndim) if image_ft.ndim == 2 or index != axis]
+            ax[1].set_title(f"SSNR (angle = atan2(q{plane_axes[0]}, q{plane_axes[1]}))")
+            for sector in range(degree_of_symmetry):
+                start = np.degrees(theta0 + sector * 2 * np.pi / degree_of_symmetry)
+                end = np.degrees(theta0 + (sector + 1) * 2 * np.pi / degree_of_symmetry)
+                label = f"Sector {sector + 1}: {start:g} to {end:g} deg"
+                line, = ax[0].plot(np.log1p(np.abs(total_power[:, sector])), label=f"Total, {label}")
+                ax[0].plot(np.log1p(noise_power[:, sector].real), '--',
+                           color=line.get_color(), label=f"Noise, {label}")
+                ax[1].plot(np.log1p(ssnr_slice[:, sector]), label=label)
+        else:
+            ax[0].plot(np.log1p(np.abs(total_power)), label='total power')
+            ax[0].plot(np.log1p(noise_power.real), label='noise power')
+            ax[1].plot(np.log1p(ssnr_slice), label='SSNR')
         ax[0].legend()
-        ax[1].plot(np.log1p(ssnr_ra[:, obj2ra.shape[1]//2].real), label='SSNR')
         ax[1].legend()
         plt.show()
-    elif image_ft.ndim == 2 and debug:
-        fig, ax = plt.subplots(1, 2, figsize=(10,5))
-        ax[0].plot(np.log1p((np.abs(obj2ra))), label='total power')
-        ax[0].plot(np.log1p((noise_power_ra).real), label='noise power') 
-        ax[0].legend()
-        ax[1].plot(np.log1p(ssnr_ra.real), label='SSNR')
-        ax[1].legend()
-        plt.show()
-
 
     ssnr = np.where(ssnr_calculator.dj > numeric_noise, ssnr, numeric_noise)
-    # ssnr = np.where(ssnr_calculator.dj > ssnr_calculator.dj[*center] * 10**(-9), ssnr, numeric_noise)
-    # ssnr = np.where(ssnr_calculator.dj < numeric_noise, 0, ssnr)
-    w = ssnr_calculator.dj / (ssnr)
+    w = np.divide(
+        ssnr_calculator.dj,
+        ssnr,
+        out=np.zeros_like(ssnr_calculator.dj, dtype=np.result_type(ssnr, ssnr_calculator.dj)),
+        where=ssnr != 0,
+    )
     shape = image_ft.shape
+    if debug:
+        dj_field = expand_averages(djra.real)
     if len(shape) == 3 and debug: 
         fig, ax = plt.subplots(1, 2, figsize=(10,5))
         ax[0].plot(np.log1p(10**3 * (ssnr))[shape[0]//2:, shape[1]//2, shape[2]//2])
         ax[0].axhline(np.log1p(10**3 ), color='r', linestyle='--')
         ax[0].axhline(np.log1p(10**4 ), color='r', linestyle='--')
         ax[0].axhline(np.log1p(10**5 ), color='r', linestyle='--')
-        ax[1].plot(np.log1p(10**3 * (dja))[shape[0]//2:, shape[1]//2, shape[2]//2], label='Dj')
+        ax[1].plot(np.log1p(10**3 * dj_field)[shape[0]//2:, shape[1]//2, shape[2]//2], label='Dj')
         ax[1].plot(np.log1p(10**3 * (w))[shape[0]//2:, shape[1]//2, shape[2]//2], label='w')
-        # ax[1].axhline(np.log1p(10**-4 * 10**3), color='r', linestyle='--')
         ax[0].set_title('SSNR')
         ax[1].set_title('Regularization w and Dj')
         ax[1].legend()
@@ -222,7 +326,7 @@ def filter_true_wiener_sim(image_ft,
     elif len(shape) == 2 and debug: 
         fig, ax = plt.subplots(1, 2, figsize=(10,5))
         ax[0].plot(np.log1p(ssnr)[shape[0]//2:, shape[1]//2])
-        ax[1].plot(np.log1p((dja)[shape[0]//2:, shape[1]//2]))
+        ax[1].plot(np.log1p(dj_field[shape[0]//2:, shape[1]//2]))
         ax[1].plot(np.log1p((w)[shape[0]//2:, shape[1]//2]))    
         ax[0].set_title('SSNR')
         ax[1].set_title('Regularization w and Dj')
@@ -230,25 +334,10 @@ def filter_true_wiener_sim(image_ft,
 
     w = np.where(ssnr < 0.2, 10**9, w)
     w = np.where(ssnr_calculator.dj < numeric_noise, 10**9, w)
-    # w[..., :4] = 10**9
-    # w[..., -4:] = 10**9
-    # w = noise_power 
     filtered = image_ft  / (ssnr_calculator.dj + w + numeric_noise)
 
     filtered = np.nan_to_num(filtered)
     filtered = np.where(ssnr_calculator.dj < numeric_noise, 0, filtered)
-    # ssnr = np.where(ssnr_calculator.dj < numeric_noise, 0, ssnr)
-    # filtered = np.where(ssnr < 1, 0, filtered)
-    filtered_image = hpc_utils.wrapped_ifftn(filtered)
-    # fig, ax = plt.subplots(1, 2, figsize=(10,5))
-    # ax[0].imshow(np.log1p(1 + (np.abs(image_ft)))[:, :, 3], cmap='viridis')
-    # ax[1].imshow(np.log1p(1 + (np.abs(filtered)))[:, :, 3], cmap='viridis')
-    # plt.show()
-    # fig, ax, slider = utils.imshow3D(np.log1p(10**8 * np.abs(w)), axis='z', vmin=0, vmax=np.log1p(10**8), cmap='gray')
-    # plt.show()
-    # plt.imshow(np.abs(filtered_image), cmap='gray')
-    # plt.show()
-
 
     return filtered, w, ssnr
 

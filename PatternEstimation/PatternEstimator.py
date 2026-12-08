@@ -1,3 +1,4 @@
+# PatternEstimator.py v1.7: ignore_orders (orders m, not used by any estimate, phases follow from the other orders; the zero_order alias removed). v1.6: treat_composite_orders_separately_for_modulation removed (the modulation estimator decides, from_projected comes from estimator.returns_projected); v1.5: dynamic_amplitudes (moduli of the zero order subtraction estimator kept in the phase matrix); v1.4: phase method 'zero_order_subtraction' added to phase_estimation_methods; v1.3: estimation_mode ('regression' | 'histogram') and n_strongest for the zero order subtraction phases and the inversion symmetry modulation estimators
 from __future__ import annotations
 
 """
@@ -95,13 +96,14 @@ class IlluminationPatternEstimator(metaclass=DimensionMetaAbstract):
                  correct_peak_position: bool = True,
                  first_order_peaks: bool = True,
                  first_order_phases: bool = True,
+                 ignore_orders: tuple = (),
                  estimation_strategy: str = 'plane_by_plane',
                  reference_expansion: tuple = (1, 0, 1), 
-                 SSNRc: float = 1.0,
-                 treat_composite_orders_separately_for_modulation: bool = False,
+                 SSNRc: float = 0.7,
                  estimate_axial_phase_offsets: bool = True,
-                 estimation_mode: str = 'histogram',
-                 n_strongest: int = 1000,
+                 estimation_mode: str = 'regression',
+                 n_strongest: int = 100,
+                 dynamic_amplitudes: bool = False,
                  assume_uniform_shifts=True,
                  enforce_unitary: bool = False
                  ):
@@ -128,13 +130,15 @@ class IlluminationPatternEstimator(metaclass=DimensionMetaAbstract):
         self.correct_peak_position = correct_peak_position
         self.first_order_peaks = first_order_peaks
         self.first_order_phases = first_order_phases
-        self.treat_composite_orders_separately_for_modulation = treat_composite_orders_separately_for_modulation
+        self.ignore_orders = ignore_orders          # orders m (and -m, all rotations) that no estimate uses (peaks, phases, modulations); their phases follow from the other orders, their amplitudes stay as in the input illumination
+        self.modulations_from_projected = True      # set by estimate_modulation_coefficients: update_amplitudes(..., from_projected=...) of the modulation estimator that was used
         self.estimate_axial_phase_offsets = estimate_axial_phase_offsets      # 3D, dimensions[2] == 0: relative phase psi of the upper / lower axial components (needs the z-projected stack); False: no projection
         self.estimation_mode = estimation_mode      # 'regression' | 'histogram': used by the zero order subtraction phase estimator and the inversion symmetry modulation estimator
         self.n_strongest = n_strongest              # the same two: number of strongest pixels that enter the estimate (fewer are used if there are fewer)
         self.estimation_strategy = estimation_strategy
         self.reference_expansion = reference_expansion
         self.SSNRc = SSNRc
+        self.dynamic_amplitudes = dynamic_amplitudes  # zero order subtraction estimator: keep the estimated per-frame modulus ratios |c_{n,m}| in the phase matrix
         self.assume_uniform_shifts = assume_uniform_shifts
         self.enforce_unitary = enforce_unitary
 
@@ -186,12 +190,16 @@ class IlluminationPatternEstimator(metaclass=DimensionMetaAbstract):
             plt.show()
 
         # illum = self.illumination if self.illumination.dimensions[]
+        ignored = {tuple(sign * v for v in m) for m in self.ignore_orders for sign in (1, -1)}
+        ignored_keys = {key for key in self.illumination.harmonics if key[1] in ignored}
         mpeaks = utils.select_up_to_inversion(self.illumination.harmonics)
         if self.first_order_peaks:
             mpeaks = self.illumination.filter_first_orders(mpeaks)
+        mpeaks = [key for key in mpeaks if key not in ignored_keys]
         mphases = utils.select_up_to_inversion(self.illumination.rearranged_indices)
         if self.first_order_phases:
             mphases = self.illumination.filter_first_orders(mphases)
+        mphases = [key for key in mphases if key not in ignored_keys]
         if self.peak_estimation_method == 'default':
             peaks = {harmonic: self.illumination.harmonics[harmonic].wavevector for harmonic in self.illumination.harmonics}
             rotation_angles = self.illumination.angles
@@ -265,6 +273,13 @@ class IlluminationPatternEstimator(metaclass=DimensionMetaAbstract):
 
             illumination_estimated.spatial_shifts = fitted_shifts
             phase_matrix_new = illumination_estimated.phase_matrix.copy()
+            if self.dynamic_amplitudes:          # the shift model is unit modulus: restore the estimated moduli
+                with_moduli = {key: np.abs(phase_matrix_old[key]) * value / max(np.abs(value), 1e-12) if key in phase_matrix_old else value for key, value in phase_matrix_new.items()}
+                try:
+                    illumination_estimated.phase_matrix = with_moduli
+                    phase_matrix_new = dict(with_moduli)
+                except AttributeError:           # phase_matrix is derived from the shifts in this Illumination version
+                    print('dynamic_amplitudes: Illumination.phase_matrix cannot be assigned, the moduli are lost after the uniform shift fit (use assume_uniform_shifts=False)')
 
             if self.phase_debug_info_level or self.debug_info_level:
                 phases = {sim_index: np.round(np.angle(illumination_estimated.phase_matrix[sim_index]) / np.pi * 180, 1) for sim_index in phase_matrix}
@@ -291,8 +306,13 @@ class IlluminationPatternEstimator(metaclass=DimensionMetaAbstract):
 
         if self.modulation_coefficients_method != 'default':
             am = self.estimate_modulation_coefficients(stack, illumination_estimated)
-            from_projected = False if (self.modulation_coefficients_method == 'ratios_inversion' and self.treat_composite_orders_separately_for_modulation) else True
-            illumination_estimated.update_amplitudes(am, from_projected=from_projected)
+            for sim_index, z_indices in illumination_estimated.rearranged_indices.items():        # ignored orders: the amplitudes of the input illumination
+                indices = [illumination_estimated.glue_indices(sim_index, z_index) for z_index in z_indices]
+                if self.modulations_from_projected and sim_index not in am and all(index in ignored_keys for index in indices):
+                    am[sim_index] = sum(self.illumination.harmonics[index].amplitude for index in indices)
+                elif not self.modulations_from_projected:
+                    am.update({index: self.illumination.harmonics[index].amplitude for index in indices if index in ignored_keys and index not in am})
+            illumination_estimated.update_amplitudes(am, from_projected=self.modulations_from_projected)
 
         if self.modulation_debug_info_level:
             amplitudes, indices = illumination_estimated.get_all_amplitudes()
@@ -325,6 +345,7 @@ class IlluminationPatternEstimator(metaclass=DimensionMetaAbstract):
         method_name: str,
         first_order_phases: bool = True,
         debug_info_level: int = 1,
+        ignore_orders: tuple = (),
     ) -> 'PhasesEstimator':
         """
         Instantiate the correct PhasesEstimator subclass for the given
@@ -349,10 +370,12 @@ class IlluminationPatternEstimator(metaclass=DimensionMetaAbstract):
             first_order_phases=first_order_phases,
             phase_estimation_method=method_name,
             debug_info_level=debug_info_level,
+            ignore_orders=ignore_orders,
         )
         if isinstance(estimator, PhasesZeroOrderSubtractionEstimator):
             estimator.mode = self.estimation_mode
             estimator.n_strongest = self.n_strongest
+            estimator.dynamic_amplitudes = self.dynamic_amplitudes
             estimator.SSNRc = self.SSNRc
         return estimator
 
@@ -361,10 +384,10 @@ class IlluminationPatternEstimator(metaclass=DimensionMetaAbstract):
         illumination: PlaneWavesSIM,
         optical_system: OpticalSystem,
         method_name: str,
-        treat_composite_orders_separately: bool = False,
         debug_info_level: int = 1,
         SSNRc: float = 1,
         estimate_axial_phase_offsets: bool = True,
+        ignore_orders: tuple = (),
     ) -> 'ModulationEstimator':
         # the 2D / 3D version of the method is chosen from the dimensionality of the illumination
         if method_name in ('least_squares', 'peak_height_ratio', 'ratios_inversion'):
@@ -372,20 +395,20 @@ class IlluminationPatternEstimator(metaclass=DimensionMetaAbstract):
                 method_name,
                 illumination,
                 optical_system,
-                treat_composite_orders_separately=treat_composite_orders_separately,
                 debug_info_level=debug_info_level,
                 SSNRc=self.SSNRc,
                 estimate_axial_phase_offsets=estimate_axial_phase_offsets,
+                ignore_orders=ignore_orders,
                 mode=self.estimation_mode,
                 n_strongest=self.n_strongest,
             )
         return ModulationEstimator(
             illumination,
             optical_system,
-            treat_composite_orders_separately=treat_composite_orders_separately,
             debug_info_level=debug_info_level,
             SSNRc=self.SSNRc,
             estimate_axial_phase_offsets=estimate_axial_phase_offsets,
+            ignore_orders=ignore_orders,
             mode=self.estimation_mode,
             n_strongest=self.n_strongest,
         )
@@ -494,6 +517,7 @@ class IlluminationPatternEstimator2D(IlluminationPatternEstimator):
             self.illumination,
             self.optical_system,
             first_order_peaks=self.first_order_peaks,
+            ignore_orders=self.ignore_orders,
             peak_search_area_size=self.peak_search_area_size,
             zooming_factor=self.zooming_factor,
             max_iterations=self.max_iterations,
@@ -516,6 +540,7 @@ class IlluminationPatternEstimator2D(IlluminationPatternEstimator):
             self.phase_estimation_method,
             self.first_order_phases,
             self.phase_debug_info_level,
+            ignore_orders=self.ignore_orders,
         )
         return phase_estimator.estimate_phases(stack, peaks)
 
@@ -530,10 +555,11 @@ class IlluminationPatternEstimator2D(IlluminationPatternEstimator):
                 illumination_raw,
                 self.optical_system,
                 self.modulation_coefficients_method,
-                treat_composite_orders_separately=self.treat_composite_orders_separately_for_modulation,
                 debug_info_level=self.modulation_debug_info_level,
                 estimate_axial_phase_offsets=self.estimate_axial_phase_offsets,
+                ignore_orders=self.ignore_orders,
             )
+            self.modulations_from_projected = modulation_estimator.returns_projected
             return modulation_estimator.estimate_modulations(stack=stack)
             
 class IlluminationPatternEstimator3D(IlluminationPatternEstimator):
@@ -561,6 +587,7 @@ class IlluminationPatternEstimator3D(IlluminationPatternEstimator):
                 self.illumination,
                 self.optical_system,
                 first_order_peaks=self.first_order_peaks,
+                ignore_orders=self.ignore_orders,
                 peak_search_area_size=self.peak_search_area_size,
                 zooming_factor=self.zooming_factor,
                 max_iterations=self.max_iterations,
@@ -574,6 +601,7 @@ class IlluminationPatternEstimator3D(IlluminationPatternEstimator):
                 illumination2d,
                 optical_system2d,
                 first_order_peaks=self.first_order_peaks,
+                ignore_orders=self.ignore_orders,
                 peak_search_area_size=self.peak_search_area_size,
                 zooming_factor=self.zooming_factor,
                 max_iterations=self.max_iterations,
@@ -673,6 +701,7 @@ class IlluminationPatternEstimator3D(IlluminationPatternEstimator):
                 self.phase_estimation_method,
                 self.first_order_phases,
                 self.phase_debug_info_level,
+                ignore_orders=self.ignore_orders,
             )
             return phase_estimator.estimate_phases(stack, peaks)
         else:
@@ -686,6 +715,7 @@ class IlluminationPatternEstimator3D(IlluminationPatternEstimator):
                 self.phase_estimation_method,
                 self.first_order_phases,
                 self.phase_debug_info_level,
+                ignore_orders=self.ignore_orders,
             )
             if getattr(phase_estimator, 'otf_threshold', 1) is None:      # zero order subtraction: default OTF threshold of 3D SIM (the projected OTF at the pattern frequency is tiny)
                 phase_estimator.otf_threshold = 1e-5
@@ -717,10 +747,11 @@ class IlluminationPatternEstimator3D(IlluminationPatternEstimator):
             illumination_raw,
             self.optical_system,
             self.modulation_coefficients_method,
-            treat_composite_orders_separately=self.treat_composite_orders_separately_for_modulation,
             debug_info_level=self.modulation_debug_info_level,
             estimate_axial_phase_offsets=self.estimate_axial_phase_offsets,
+            ignore_orders=self.ignore_orders,
         )
+        self.modulations_from_projected = modulation_estimator.returns_projected
         modulations = modulation_estimator.estimate_modulations(stack=stack)
         # 3D, composite orders (dimensions[2] == 0): |phase offset| between the upper and the lower axial component of every lateral order
         self.axial_phase_offsets = getattr(modulation_estimator, 'phase_offsets', {})

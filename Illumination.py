@@ -796,11 +796,13 @@ class PlaneWavesSIM(Illumination, PeriodicStructure):
                 index = self.glue_indices(sim_index, z_index)
                 if from_projected:
                     if sim_index not in new_amplitudes:
-                        raise KeyError(f"Key {index} not found in new (projected) amplitudes!")
+                        print(f"Key {sim_index} not found in new (projected) amplitudes, skipping...")
+                        continue
                     self.harmonics[index].amplitude = new_amplitudes[sim_index] / len(self.rearranged_indices[sim_index])
                 else: 
                     if index not in new_amplitudes: 
-                        raise KeyError(f"Key {index} not found in new amplitudes!")
+                        print(f"Key {index} not found in new amplitudes, skipping...")
+                        continue
                     self.harmonics[index].amplitude = new_amplitudes[index]
         self.normalize_spatial_waves()
 

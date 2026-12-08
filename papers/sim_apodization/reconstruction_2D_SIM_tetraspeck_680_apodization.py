@@ -224,7 +224,7 @@ print(stack.shape)
 configurations = BFPConfiguration(refraction_index=nmedium)
 
 if dataset == 'omx':
-    angles=(45 / 180 * np.pi, 165 / 180 * np.pi , 105 / 180 * np.pi)
+    angles=(45 / 180 * np.pi, 165 / 180 * np.pi , 285 / 180 * np.pi)
     Mr=3
     Mt=5
 elif dataset == 'slm':
@@ -258,14 +258,14 @@ else:
         illumination=illumination,
         optical_system=optical_system,
         peak_estimation_method='interpolation',
-        phase_estimation_method='zero_order_subtraction',
+        phase_estimation_method='autocorrelation',
         modulation_coefficients_method='ratios_inversion',
         peak_search_area_size=21,
         zooming_factor=100,
         max_iterations=2,
         debug_info_level=1,
-        phase_debug_info_level=2,
-        modulation_debug_info_level=2,
+        phase_debug_info_level=1,
+        modulation_debug_info_level=1,
         first_order_peaks=False, 
         assume_uniform_shifts=True
     )
@@ -275,7 +275,7 @@ else:
     illumination.save(illumination_file)
     print(f"Saved estimated illumination pattern.")
 
-quit()
+# quit()
 # for r in illumination.Mr:
 #     wavevector = illumination.get_wavevector((r, (2, 0)))
     
@@ -361,13 +361,30 @@ fig, ax = plt.subplots(1, 1, figsize=(15, 5))
 fig.suptitle('Filtered images')
 ax.imshow(np.log1p(np.abs((filtered_fourier))).T, cmap='gray', origin='lower')
 ax.set_title('Fourier')
-    
+
+# plane_wave_wavevectors=[illumination.harmonics[(0, (2, 0))].wavevector/2., 
+#                       illumination.harmonics[(1, (2, 0))].wavevector/2., 
+#                       illumination.harmonics[(2, (2, 0))].wavevector/2.]
 
 apodization_auto = AutocorrelationApodizationSIM2D(
     optical_system=optical_system,
     illumination=illumination,
+    # plane_wave_wavevectors=plane_wave_wavevectors,
 )
+
+# apodization_auto_precise = AutocorrelationApodizationSIM2D(
+#     optical_system=optical_system,
+#     illumination=illumination,
+#     plane_wave_wavevectors=plane_wave_wavevectors,
+# )
+
 apodization_filter_auto = apodization_auto.apodization_function
+fig, ax = plt.subplots(1, 2, figsize=(10, 10))
+ax[0].imshow(np.log1p(10**4*np.abs(apodization_filter_auto)).T, cmap='gray', origin='lower')
+ax[0].set_title('Autocorrelation Apodization')
+ax[1].imshow(np.log1p(10**4*np.abs(apodization_auto.apodization_function)).T, cmap='gray', origin='lower')
+ax[1].set_title('Autocorrelation Precise')
+plt.show()
 
 apodization_triangular = TriangularApodizationSIM2D(optical_system, illumination)
 apodization_filter1  = apodization_triangular.apodization_function
@@ -378,6 +395,18 @@ apodization_filter04 = apodization_triangular.apodization_function
 apodized_auto       = np.abs(wrapped_ifftn(apodization_filter_auto * filtered_fourier))
 apodized1    = np.abs(wrapped_ifftn(apodization_filter1 * filtered_fourier))
 apodized04    = np.abs(wrapped_ifftn(apodization_filter04 * filtered_fourier))
+
+_negativity_images = {
+    "Triangular": wrapped_ifftn(apodization_filter1 * filtered_fourier).real,
+    "Triangular 0.4": wrapped_ifftn(apodization_filter04 * filtered_fourier).real,
+    "Autocorrelation": wrapped_ifftn(apodization_filter_auto * filtered_fourier).real,
+}
+print("Negativity level, lateral (% of positive signal)")
+print(" | ".join(f"{name:>16}" for name in _negativity_images))
+print(" | ".join(
+    f"{np.abs(img[img < 0].sum()) / img[img > 0].sum() * 100:15.3f}%"
+    for img in _negativity_images.values()
+))
 
 fig, ax = plt.subplots(1, 4, figsize=(15, 5))
 # fig.suptitle('Apodized images')

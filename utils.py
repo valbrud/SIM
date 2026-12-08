@@ -315,10 +315,10 @@ def average_rings2d(array: np.ndarray, axes: tuple[np.ndarray] = None, degree_of
     r_step = ax[1] - ax[0]
     X, Y = np.meshgrid(axes[1], axes[0])
     R = (X ** 2 + Y ** 2) ** 0.5
-    THETA = np.angle(X + 1j * Y)
+    THETA = np.mod(np.angle(X + 1j * Y) - theta0 + 32 * np.finfo(float).eps, 2 * np.pi)
+    sector = (THETA < 2 * np.pi / degree_of_symmetry) | (R < 1e-10)
     for i, r in enumerate(ax-1e-9):
-        theta_max = theta0 + 2 * np.pi / degree_of_symmetry
-        samples = array[(R >= r) * (R < r + r_step) * (THETA >= theta0) * (THETA < theta_max)]
+        samples = array[(R >= r) & (R < r + r_step) & sector]
         # plt.imshow((R >= r) * (R < r + r_step) * (THETA >= theta0) * (THETA < theta_max))
         # plt.show()
         averaged[i] = np.mean(samples)

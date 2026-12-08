@@ -30,6 +30,7 @@ from reconstructions.read_omx_otf import read_otf
 import mrcfile
 import background_estimation
 
+
 Nl = 256
 Na = 51
 wavelength = 525
@@ -140,7 +141,7 @@ if os.path.exists(illumination_file) and not FORCE_RECOMPUTE:
 else:
     print("Estimating illumination pattern")
     illumination = configurations.get_2_oblique_s_waves_and_s_normal(
-    alpha-0.2, 
+    alpha-0.1, 
     1, 1,
     Mr=3,
     Mt=5, 
@@ -155,23 +156,21 @@ else:
         illumination=illumination,
         optical_system=optical_system3D,
         peak_estimation_method = 'cross_correlation',
-        phase_estimation_method = 'zero_order_subtraction',
-        modulation_coefficients_method = 'ratios_inversion',
-        peak_search_area_size=10,
+        phase_estimation_method = 'autocorrelation',
+        modulation_coefficients_method = 'least_squares',
+        peak_search_area_size=41,
         zooming_factor=100, 
         max_iterations=2, 
         debug_info_level=1, 
-        modulation_debug_info_level = 2, 
-        phase_debug_info_level = 1, 
+        phase_debug_info_level=1, 
+        modulation_debug_info_level = 3, 
+        assume_uniform_shifts = False,
         first_order_peaks=False, 
-        first_order_phases=True,
-        treat_composite_orders_separately_for_modulation=False, 
         correct_peak_position=True, 
         enforce_unitary=False, 
-        assume_uniform_shifts=False,
-        n_strongest=1000, 
-        SSNRc=0.1,
-
+        n_strongest=4000, 
+        SSNRc=0.01, 
+        estimation_mode='histogram'
     )
 
     illumination = pattern_estimator.estimate_illumination_parameters(
@@ -187,15 +186,9 @@ else:
 #     optical_system=optical_system3D, 
 #     debug_info_level=1, 
 # )
-modulation_estimator = ModulationEstimatorInversionSymmetry(
-    illumination=illumination,
-    optical_system=optical_system3D, 
-    debug_info_level=2, 
-    treat_composite_orders_separately=True,
-    SSNRc=0.1
-)
-modulations = modulation_estimator.estimate_modulations(stack, downsample_factor=1)
-print("Estimated modulations:", modulations)
+
+# modulations = modulation_estimator.estimate_modulations(stack, downsample_factor=1)
+# print("Estimated modulations:", modulations)
 # illumination.update_amplitudes(modulations, from_projected=False)
 # illumination.save(illumination_file)
 
@@ -222,22 +215,22 @@ illumination_reconstruction = illumination_reconstruction.project_in_quasi_2D()
 # reconstructed = reconstructor.reconstruct(stack)
 kernel = kernels.combined_low_pass_notch_kernel(11, 11) 
 # kernel = kernels.sinc_kernel2d(9)
-reconstructor = ReconstructorSpatialDomain3DSliced(illumination_reconstruction, optical_system3D, kernel, unitary=False)
-# reconstructor = ReconstructorFourierDomain3D(illumination, optical_system3D, return_ft=False, unitary=False)
+# reconstructor = ReconstructorSpatialDomain3DSliced(illumination_reconstruction, optical_system3D, kernel, unitary=False)
+reconstructor = ReconstructorFourierDomain3D(illumination, optical_system3D, return_ft=False, unitary=False)
 reconstructed = reconstructor.reconstruct(stack).real
 
-fig, ax, slider = utils.imshow3D(reconstructed)
+# fig, ax, slider = utils.imshow3D(reconstructed)
 # plt.show()
 # # fig, ax = plt.subplots(1, 2)
 # # ax[0].imshow(np.log1p(10**3 * np.abs(reconstructed)).T, cmap='gray', origin='lower')
 # # ax[1].imshow(np.real(hpc_utils.wrapped_ifftn(reconstructed)).T, cmap='gray', origin='lower')
 # # plt.show()
 
-# ssnr_calculator = SSNRSIM3D(illumination, optical_system3D, kernel=kernel)
-ssnr_calculator = SSNRSIM3D(illumination, optical_system3D, kernel=kernel, illumination_reconstruction=illumination_reconstruction, imperfect_phase_shifts=True)
+ssnr_calculator = SSNRSIM3D(illumination, optical_system3D)
+# ssnr_calculator = SSNRSIM3D(illumination, optical_system3D, kernel=kernel, illumination_reconstruction=illumination_reconstruction, imperfect_phase_shifts=True)
 
-slider = utils.imshow3D(np.log1p(10**5 * np.abs(ssnr_calculator.ssnri)))
-plt.show()
+# slider = utils.imshow3D(np.log1p(10**5 * np.abs(ssnr_calculator.ssnri)))
+# plt.show()
 # del ReconstructorFourierDomain3D
 del reconstructor
 del stack 
@@ -247,7 +240,8 @@ pickle.dump(ssnr_calculator, open(current_dir + '/ssnr_calculator_sparse.pkl', '
 filtered_ft, _, _ = filter_true_wiener_sim(
     hpc_utils.wrapped_fftn(reconstructed), 
     ssnr_calculator,    
-    match_high_frequencies=True
+    match_high_frequencies=False, 
+    debug=True
 )
 pickle.dump(filtered_ft, open(current_dir + '/filtered_ft_sparse.pkl', 'wb'))
 

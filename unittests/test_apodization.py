@@ -15,7 +15,62 @@ import hpc_utils
 from Sources import PlaneWave, IntensityHarmonic3D, IntensityHarmonic2D
 import scipy
 import matplotlib.pyplot as plt
-from Apodization import AutocorrelationApodizationSIM2D, AutocorrelationApodizationSIM3D, TriangularApodizationSIM
+from Apodization import (
+    AutocorrelationApodizationPointScanning,
+    AutocorrelationApodizationSIM2D,
+    AutocorrelationApodizationSIM3D,
+    TriangularApodizationSIM,
+)
+
+
+class TestSquareDetectionCTF(unittest.TestCase):
+    def setUp(self):
+        self.optical_system = OpticalSystems.System4f3D(
+            alpha=np.pi / 6, refractive_index_medium=2., refractive_index_sample=2.
+        )
+        self.optical_system.compute_psf_and_otf_coordinates((8., 8., 40.), (17, 17, 201))
+        self.original = self.optical_system.get_transfer_function_support(squeeze_to_center=True)
+        self.center = self.original.shape[0] // 2
+
+    def apodization(self, angle):
+        return AutocorrelationApodizationPointScanning(
+            self.optical_system, self.optical_system, square_SIMmetry_angle=angle
+        )
+
+    def test_default_preserves_detection_support_and_constructs_otf(self):
+        apodization = self.apodization(None)
+        np.testing.assert_array_equal(apodization.ctf_support_detection, self.original)
+        self.assertTrue(np.all(np.isfinite(apodization.ideal_otf)))
+        self.assertAlmostEqual(np.max(apodization.ideal_otf), 1.)
+
+    def test_square_clips_diagonals_but_preserves_original_support_on_axes(self):
+        apodization = self.apodization(0.)
+        support = apodization.ctf_support_detection
+        center = self.center
+        np.testing.assert_array_equal(support[center, :, :], self.original[center, :, :])
+        np.testing.assert_array_equal(support[:, center, :], self.original[:, center, :])
+        self.assertTrue(np.any(self.original[center + 5, center + 5]))
+        self.assertFalse(np.any(support[center + 5, center + 5]))
+        self.assertTrue(np.any(support))
+        self.assertFalse(np.any((support != 0) & (self.original == 0)))
+
+    def test_rotation_changes_which_directions_are_preserved(self):
+        support = self.apodization(np.pi / 4).ctf_support_detection
+        center = self.center
+        self.assertTrue(np.any(self.original[center + 5, center + 5]))
+        np.testing.assert_array_equal(
+            support[center + 5, center + 5], self.original[center + 5, center + 5]
+        )
+        self.assertTrue(np.any(self.original[center + 7, center]))
+        self.assertFalse(np.any(support[center + 7, center]))
+        qx, qy = self.optical_system.otf_frequencies[:2]
+        limit = self.optical_system.NA / np.sqrt(2)
+        inside = (np.abs(qx[:, None]) <= limit) & (np.abs(qy[None, :]) <= limit)
+        np.testing.assert_array_equal(support, np.where(inside[..., None], self.original, 0))
+
+    def test_invalid_angle_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.apodization(np.nan)
 
 class TestTriangulareApodization2D(unittest.TestCase):
     def setUp(self):

@@ -320,13 +320,24 @@ class AutocorrelationApodizationWidefield(AutocorrelationApodization):
 
 
 class AutocorrelationApodizationPointScanning(AutocorrelationApodization):
-    def __init__(self, optical_system_excitation: OpticalSystem, optical_system_detection: OpticalSystem):
+    """Autocorrelation apodization with an optional rotated square detection pupil.
+
+    ``square_SIMmetry_angle`` is the angle in radians from the first lateral
+    frequency axis to a square vertex. The square is inscribed in the detection
+    pupil's lateral support; the original CTF is retained inside it.
+    """
+
+    def __init__(self, optical_system_excitation: OpticalSystem, optical_system_detection: OpticalSystem, square_SIMmetry_angle=None):
         utils.validate_init_types(
             optical_system_excitation=(optical_system_excitation, OpticalSystem),
             optical_system_detection=(optical_system_detection, OpticalSystem),
+            square_SIMmetry_angle=(square_SIMmetry_angle, (type(None), int, float, np.integer, np.floating)),
         )
+        if square_SIMmetry_angle is not None and not np.isfinite(square_SIMmetry_angle):
+            raise ValueError("square_SIMmetry_angle must be finite.")
         self._optical_system_excitation = optical_system_excitation
         self._optical_system = optical_system_detection
+        self._square_SIMmetry_angle = square_SIMmetry_angle
         super().__init__()
  
     @property
@@ -335,7 +346,18 @@ class AutocorrelationApodizationPointScanning(AutocorrelationApodization):
 
     @property
     def ctf_support_detection(self):
-        return self._optical_system.get_transfer_function_support(squeeze_to_center=True)
+        ctf_detection = self._optical_system.get_transfer_function_support(squeeze_to_center=True)
+        if self._square_SIMmetry_angle is not None:
+            qx, qy = self._optical_system.otf_frequencies[:2]
+            angle = self._square_SIMmetry_angle
+            cosine, sine = np.cos(angle), np.sin(angle)
+            along = qx[:, None] * cosine + qy[None, :] * sine
+            perpendicular = -qx[:, None] * sine + qy[None, :] * cosine
+            cutoff = self._optical_system.NA
+            tolerance = np.finfo(float).eps * max(1., abs(cutoff)) * 8
+            square = np.abs(along) + np.abs(perpendicular) <= cutoff + tolerance
+            ctf_detection = np.where(square[..., None], ctf_detection, 0)
+        return ctf_detection
 
     def _compute_ideal_transfer_functions(self, **kwargs):
         ideal_excitatiton = np.where(np.abs(self.ctf_support_exitation) > 10**-12 * np.amax(self.ctf_support_exitation), 1., 0)
@@ -438,7 +460,7 @@ class AutocorrelationApodizationSIM3D(AutocorrelationApodizationSIM, Apodization
 
 class AutocorrelationApodizationISMpSIM3D(AutocorrelationApodizationISM):
     dimensionality = 3
-    def __init__(self, optical_system_base, q_cut_off_lateral, q_cut_off_axial, scaling=1.0):
+    def __init__(self, optical_system_base, q_cut_off_lateral, q_cut_off_axial, scaling=1.0, square_SIMmetry_angle = None):
         # Solve, in radians, for alpha1 and alpha2 from
         #   nmedium * (1 - cos(alpha1) + 1 - cos(alpha2)) = cut_off_axial
         #   2 * nmedium * (sin(alpha1) + sin(alpha2)) = cut_off_axial.
@@ -478,4 +500,4 @@ class AutocorrelationApodizationISMpSIM3D(AutocorrelationApodizationISM):
         optical_system_excitation_spurious.psf_coordinates = optical_system_base.psf_coordinates
         optical_system_detection_spurious.psf_coordinates = optical_system_base.psf_coordinates
 
-        super().__init__(optical_system_excitation_spurious, optical_system_detection_spurious)
+        super().__init__(optical_system_excitation_spurious, optical_system_detection_spurious, square_SIMmetry_angle=square_SIMmetry_angle)

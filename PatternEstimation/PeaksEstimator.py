@@ -46,7 +46,8 @@ class PeaksEstimator(metaclass=DimensionMetaAbstract):
                  zooming_factor: int = 100,
                  max_iterations: int = 2,
                  debug_info_level: int = 1,
-                 correct_peak_position: bool = True):
+                 correct_peak_position: bool = True,
+                 ignore_orders: tuple = ()):
         utils.validate_init_types(
             illumination=(illumination, PlaneWavesSIM),
             optical_system=(optical_system, OpticalSystem),
@@ -68,6 +69,8 @@ class PeaksEstimator(metaclass=DimensionMetaAbstract):
         self._m = utils.select_up_to_inversion(self.illumination.harmonics)
         if first_order_peaks:
             self._m = self.illumination.filter_first_orders(self._m)
+        ignored = {tuple(sign * v for v in m) for m in ignore_orders for sign in (1, -1)}          # orders m that are not estimated; their wavevectors follow from the base vectors
+        self._m = [key for key in self._m if key[1] not in ignored]
 
     @abstractmethod
     def estimate_peaks(

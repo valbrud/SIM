@@ -16,6 +16,8 @@ import WienerFiltering
 import hpc_utils
 from config.BFPConfigurations import *
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 import time
 import skimage
 from matplotlib.widgets import Slider
@@ -1054,6 +1056,264 @@ class TestFlat(unittest.TestCase):
         # fig.savefig(f'{path_to_figures}square_sim_anisotropies_fz={:.2f}_r_={:.2f}.png'.format(two_NA_fz[arg], r))
         plt.show()
 
+
+
+class TestSectorialWienerFilter(unittest.TestCase):
+    @staticmethod
+    def make_calculator(shape):
+        axes = tuple(
+            np.arange(size, dtype=float) - size // 2
+            for size in shape
+        )
+        coordinates = np.meshgrid(*axes, indexing="ij")
+        radius_squared = sum(coordinate**2 for coordinate in coordinates)
+        support_radius = min(shape) // 3
+        dj = np.where(radius_squared < support_radius**2, 1.0, 1e-9)
+        image_ft = (
+            5
+            + sum((index + 1) * coordinate for index, coordinate in enumerate(coordinates))
+            / max(shape)
+        ).astype(complex)
+        calculator = SimpleNamespace(
+            dj=dj,
+            vj=np.full(shape, 0.1),
+            readout_noise_variance=0.0,
+            optical_system=SimpleNamespace(otf_frequencies=axes),
+        )
+        return image_ft, calculator
+
+    def test_2d_sector_angle_rotates_sector_boundaries(self):
+        image_ft, calculator = self.make_calculator((31, 31))
+
+        _, _, lower_sector = WienerFiltering.filter_true_wiener_sim(
+            image_ft,
+            calculator,
+            degree_of_symmetry=4,
+            theta0=-np.pi / 2,
+            match_high_frequencies=False,
+        )
+        _, _, upper_sector = WienerFiltering.filter_true_wiener_sim(
+            image_ft,
+            calculator,
+            degree_of_symmetry=4,
+            theta0=-np.pi / 4,
+            match_high_frequencies=False,
+        )
+
+        self.assertEqual(lower_sector.shape, image_ft.shape)
+        self.assertTrue(np.isfinite(lower_sector).all())
+        self.assertFalse(np.allclose(lower_sector, upper_sector))
+
+    def test_sector_profiles_are_applied_to_their_own_quadrants(self):
+        for shape, axis in (((21, 21), 2), ((13, 21, 21), 0),
+                            ((21, 13, 21), 1), ((21, 21, 13), 2)):
+            with self.subTest(shape=shape, axis=axis):
+                frequencies = tuple(np.arange(n) - n // 2 for n in shape)
+                lateral = [i for i in range(len(shape)) if len(shape) == 2 or i != axis]
+                x, y = np.meshgrid(frequencies[lateral[0]], frequencies[lateral[1]], indexing="ij")
+                angle = np.mod(np.angle(y + 1j * x), 2 * np.pi)
+                sectors = np.minimum((angle / (np.pi / 2)).astype(int), 3)
+                plane = np.array([3., 4., 5., 6.])[sectors]
+                if len(shape) == 2:
+                    image_ft = plane.copy()
+                else:
+                    image_ft = np.moveaxis(
+                        np.repeat(plane[..., None], shape[axis], axis=-1), -1, axis
+                    )
+                center = tuple(n // 2 for n in shape)
+                image_ft[center] = 10
+                calculator = SimpleNamespace(
+                    dj=np.ones(shape),
+                    vj=np.full(shape, 0.1),
+                    readout_noise_variance=0.,
+                    optical_system=SimpleNamespace(otf_frequencies=frequencies),
+                )
+                filtered, _, ssnr = WienerFiltering.filter_true_wiener_sim(
+                    image_ft.astype(complex), calculator, degree_of_symmetry=4,
+                    axis=axis, match_high_frequencies=False,
+                )
+
+                values = []
+                gains = []
+                for x_offset, y_offset in ((3, 3), (3, -3), (-3, -3), (-3, 3)):
+                    position = list(center)
+                    position[lateral[0]] += x_offset
+                    position[lateral[1]] += y_offset
+                    position = tuple(position)
+                    values.append(ssnr[position])
+                    gains.append(filtered[position] / image_ft[position])
+                expected = (np.array([3., 4., 5., 6.]) ** 2 - 1) / (1 + 1e-6)
+                np.testing.assert_allclose(values, expected, rtol=1e-6)
+                self.assertEqual(len(np.unique(gains)), 4)
+
+                boundary_values = []
+                for x_offset, y_offset in ((0, 4), (4, 0), (0, -4), (-4, 0)):
+                    position = list(center)
+                    position[lateral[0]] += x_offset
+                    position[lateral[1]] += y_offset
+                    boundary_values.append(ssnr[tuple(position)])
+                np.testing.assert_allclose(
+                    boundary_values,
+                    (expected + np.roll(expected, 1)) / 2,
+                    rtol=1e-6,
+                )
+
+                seam_values = []
+                for x_offset in (-1, 1):
+                    position = list(center)
+                    position[lateral[0]] += x_offset
+                    position[lateral[1]] += 4
+                    seam_values.append(ssnr[tuple(position)])
+                fraction = np.arctan(1 / 4) / (np.pi / 2)
+                midpoint = (expected[3] + expected[0]) / 2
+                np.testing.assert_allclose(
+                    seam_values,
+                    [midpoint + fraction * (expected[3] - expected[0]),
+                     midpoint + fraction * (expected[0] - expected[3])],
+                    rtol=1e-6,
+                )
+
+    def test_full_ring_and_wrapped_sector_start(self):
+        image_ft, calculator = self.make_calculator((31, 31))
+        _, _, full_ring = WienerFiltering.filter_true_wiener_sim(
+            image_ft, calculator, degree_of_symmetry=1, match_high_frequencies=False
+        )
+        self.assertAlmostEqual(full_ring[18, 19], full_ring[12, 11])
+
+        _, _, sector = WienerFiltering.filter_true_wiener_sim(
+            image_ft, calculator, degree_of_symmetry=4, theta0=np.pi / 4,
+            match_high_frequencies=False,
+        )
+        _, _, wrapped = WienerFiltering.filter_true_wiener_sim(
+            image_ft, calculator, degree_of_symmetry=4, theta0=np.pi / 4 + 2 * np.pi,
+            match_high_frequencies=False,
+        )
+        np.testing.assert_allclose(sector, wrapped)
+
+    def test_3d_axis_modes_return_full_shape_and_keep_high_frequency_matching(self):
+        image_ft, calculator = self.make_calculator((9, 11, 13))
+
+        for axis in (0, 1, 2, "y"):
+            with self.subTest(axis=axis):
+                filtered, regularization, ssnr = WienerFiltering.filter_true_wiener_sim(
+                    image_ft,
+                    calculator,
+                    axis=axis,
+                    degree_of_symmetry=2,
+                    theta0=-np.pi,
+                    match_high_frequencies=True,
+                )
+                self.assertEqual(filtered.shape, image_ft.shape)
+                self.assertEqual(regularization.shape, image_ft.shape)
+                self.assertEqual(ssnr.shape, image_ft.shape)
+                self.assertTrue(np.isfinite(filtered).all())
+                self.assertTrue(np.isfinite(regularization).all())
+                self.assertTrue(np.isfinite(ssnr).all())
+
+    def test_high_frequency_normalization_uses_one_mean_for_all_sectors_and_slices(self):
+        image_ft = np.ones((3, 2, 2), dtype=complex)
+        calculator = SimpleNamespace(
+            dj=np.ones(image_ft.shape),
+            vj=np.ones(image_ft.shape),
+            readout_noise_variance=0.,
+            optical_system=SimpleNamespace(otf_frequencies=()),
+        )
+        total_power = np.array([
+            [[9., 9.], [9., 9.]],
+            [[4., 4.], [4., 4.]],
+            [[1., 3.], [5., 7.]],
+        ])
+        dj_profile = np.ones(total_power.shape)
+        dj_profile[-1] = 0
+        noise_profile = np.ones(total_power.shape)
+        before = set(plt.get_fignums())
+        with patch.object(WienerFiltering, "_sectorial_ring_averages",
+                          side_effect=[total_power, dj_profile, noise_profile]), \
+             patch.object(WienerFiltering, "_expand_sectorial_ring_averages",
+                          side_effect=lambda values, *args: values.copy()), \
+             patch("matplotlib.pyplot.show"), patch("builtins.print") as print_mock:
+            _, _, ssnr = WienerFiltering.filter_true_wiener_sim(
+                image_ft, calculator, degree_of_symmetry=2, debug=True,
+                match_high_frequencies=True,
+            )
+
+        print_mock.assert_any_call("edge", 1)
+        print_mock.assert_any_call("high-frequency normalization:", 4.)
+        np.testing.assert_allclose(ssnr[0], np.full((2, 2), 1.25 / (1 + 1e-6)))
+        for number in set(plt.get_fignums()) - before:
+            plt.close(number)
+
+    def test_ssnr_is_real_for_complex_noise_estimates(self):
+        for shape in ((21, 21), (11, 11, 9)):
+            with self.subTest(shape=shape):
+                image_ft, calculator = self.make_calculator(shape)
+                calculator.dj = calculator.dj.astype(complex)
+                calculator.vj = calculator.vj.astype(complex) * (1 + 0.2j)
+                _, _, ssnr = WienerFiltering.filter_true_wiener_sim(
+                    image_ft, calculator, degree_of_symmetry=4,
+                    match_high_frequencies=False,
+                )
+                self.assertTrue(np.isrealobj(ssnr))
+                self.assertTrue(np.isfinite(ssnr).all())
+                center = tuple(size // 2 for size in shape)
+                noise = 0.5 + 0.1j
+                expected = (abs(25 - noise) / (noise + 1e-6)).real
+                self.assertAlmostEqual(ssnr[center], expected)
+
+    def test_debug_plots_label_sector_angles(self):
+        for shape, axis, plane_axes in (((21, 21), 2, (0, 1)),
+                                        ((9, 11, 13), 0, (1, 2))):
+            with self.subTest(shape=shape):
+                image_ft, calculator = self.make_calculator(shape)
+                before = set(plt.get_fignums())
+                with patch("matplotlib.pyplot.show"):
+                    WienerFiltering.filter_true_wiener_sim(
+                        image_ft, calculator, degree_of_symmetry=2,
+                        theta0=-np.pi / 4, axis=axis, debug=True,
+                        match_high_frequencies=False,
+                    )
+                figures = [plt.figure(number) for number in sorted(set(plt.get_fignums()) - before)]
+                self.assertEqual(len(figures), 2)
+                ax = figures[0].axes[1]
+                self.assertEqual(
+                    ax.get_legend_handles_labels()[1],
+                    ["Sector 1: -45 to 135 deg", "Sector 2: 135 to 315 deg"],
+                )
+                self.assertIn(f"atan2(q{plane_axes[0]}, q{plane_axes[1]})", ax.get_title())
+                for figure in figures:
+                    plt.close(figure)
+
+    def test_debug_path_and_3d_ssnr_method_delegate_to_filter(self):
+        image_ft, calculator = self.make_calculator((9, 9, 9))
+        with patch("matplotlib.pyplot.show"):
+            filtered_ssnr = SSNRSIM3D.ssnr_like_sectorial_average_from_image(
+                calculator,
+                image_ft,
+                degree_of_symmetry=2,
+                theta0=-np.pi,
+                axis="z",
+            )
+            direct_ssnr = WienerFiltering.filter_true_wiener_sim(
+                image_ft,
+                calculator,
+                degree_of_symmetry=2,
+                theta0=-np.pi,
+                axis="z",
+            )[2]
+            debug_result = WienerFiltering.filter_true_wiener_sim(
+                image_ft,
+                calculator,
+                degree_of_symmetry=2,
+                theta0=-np.pi,
+                axis=2,
+                debug=True,
+                match_high_frequencies=False,
+            )[2]
+
+        self.assertTrue(np.array_equal(filtered_ssnr, direct_ssnr))
+        self.assertEqual(debug_result.shape, image_ft.shape)
+        self.assertTrue(np.isfinite(debug_result).all())
+        plt.close("all")
 
 
 

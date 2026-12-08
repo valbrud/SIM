@@ -20,6 +20,28 @@ black_green = LinearSegmentedColormap.from_list("black_green", ["black", "#00ff0
 black_magenta = LinearSegmentedColormap.from_list("black_magenta", ["black", "#ff00ff"])
 
 
+def _print_negativity_table(triangular, ism, ismp):
+    volumes = (triangular, ism, ismp)
+    methods = ("Triangular", "ISM", "ISMp")
+    regions = (
+        ("Total", lambda volume: volume),
+        ("Lateral", lambda volume: volume[:, :, volume.shape[2] // 2]),
+        ("Axial", lambda volume: volume[:, volume.shape[1] // 2, :].T),
+    )
+
+    print("Negativity level (% of positive signal)")
+    print(f"{'Region':<10} | " + " | ".join(f"{method:>12}" for method in methods))
+    print("-" * 56)
+    for region_name, get_region in regions:
+        percentages = []
+        for volume in volumes:
+            data = get_region(volume)
+            negative_sum = np.abs(data[data < 0].sum())
+            positive_sum = data[data > 0].sum()
+            percentages.append(negative_sum / positive_sum * 100)
+        print(f"{region_name:<10} | " + " | ".join(f"{value:11.3f}%" for value in percentages))
+
+
 plt.rcParams['font.size'] = 30 
 plt.rcParams['axes.titlesize'] = 30    
 plt.rcParams['axes.labelsize'] = 30     
@@ -27,33 +49,34 @@ plt.rcParams['xtick.labelsize'] = 30
 plt.rcParams['ytick.labelsize'] = 30    
 plt.rcParams['legend.fontsize'] = 30   
 
-Nl = 256
-Na = 41
-wavelength = 525
-px_scaled = 82
-dx = px_scaled / wavelength
-dz = 125 / wavelength
-
-NA = 1.42
-nmedium = 1.518
-alpha = np.arcsin(NA / nmedium)
-
-fx_cutoff = 2 * NA 
-fz_cutoff = nmedium * (1 - np.cos(alpha)) 
-
-rmax = Nl//2 * dx
-zmax = Na//2 * dz
-
-psf_size3d = (2 * rmax, 2 * rmax, 2 * zmax)
-
-x = np.linspace(-rmax, rmax, Nl, endpoint = Nl%2)
-y = np.linspace(-rmax, rmax, Nl, endpoint = Nl%2)
-z = np.linspace(-zmax, zmax, Na, endpoint = Na%2)
-
 for reconstruction in [
     'dense',
     'sparse'
       ]:
+    
+    Nl = 256
+    Na = 41
+    wavelength = 525 if reconstruction == 'sparse' else 488
+    px_scaled = 82
+    dx = px_scaled / wavelength
+    dz = 125 / wavelength
+
+    NA = 1.42
+    nmedium = 1.518
+    alpha = np.arcsin(NA / nmedium)
+
+    fx_cutoff = 2 * NA 
+    fz_cutoff = nmedium * (1 - np.cos(alpha)) 
+
+    rmax = Nl//2 * dx
+    zmax = Na//2 * dz
+
+    psf_size3d = (2 * rmax, 2 * rmax, 2 * zmax)
+
+    x = np.linspace(-rmax, rmax, Nl, endpoint = Nl%2)
+    y = np.linspace(-rmax, rmax, Nl, endpoint = Nl%2)
+    z = np.linspace(-zmax, zmax, Na, endpoint = Na%2)
+
     lateral_settings = dict(
         dx= 41,
         units='nm',        
@@ -130,12 +153,7 @@ for reconstruction in [
 
 
         print('Reconstruction {}'.format(reconstruction))
-        for name, volume in (('TRIANGUALAR', apodized_triangular), ('ISM', apodized_ISM), ('ISMp', apodized_ISMp)):
-            negative = volume[volume < 0]
-            print(f'APODIZATION TOTAL {name}, negative pixels', negative.size, np.round(negative.size / volume.size * 100, 3), "%")
-            print(f'Negativity level total {name}', np.round(np.abs(negative.sum() / volume[volume > 0].sum()) * 100, 3), "%")
-            print(f'Max {name}, ', volume.max(), f'Min {name}, ', volume.min())
-            print(f'Most negative {name}, ', volume.min(), "maximum negativity level", np.round(np.abs(volume.min() / volume.max()) * 100, 3), "%")
+        _print_negativity_table(apodized_triangular, apodized_ISM, apodized_ISMp)
         
         colormap = black_green if reconstruction == 'dense' else black_magenta
         fig, ax = plt.subplots(1, 3, figsize=(30, 12))
@@ -188,21 +206,9 @@ for reconstruction in [
             ax[1, i].imshow(lateral_slice, cmap=colormap, origin='lower',
                             vmin=lateral_slice.min(), vmax=lateral_slice.max())
         fig.savefig(current_dir + f"/Figures/experiments/reconstructed_slice_{reconstruction}.png", bbox_inches='tight', pad_inches = 0, dpi=300)
-        print('Reconstruction {} slices'.format(reconstruction))
-        for name, volume in (('TRIANGULAR', apodized_triangular), ('ISM', apodized_ISM), ('ISMp', apodized_ISMp)):
-            for orientation, slice_data in (
-                ('AXIAL', volume[:, volume.shape[1] // 2, :].T),
-                ('LATERAL', volume[:, :, volume.shape[2] // 2]),
-            ):
-                negative = slice_data[slice_data < 0]
-                label = f'{name} {orientation}'
-                print(f'APODIZATION SLICE {label}, negative pixels', negative.size, np.round(negative.size / slice_data.size * 100, 3), "%")
-                print(f'Negativity level total {label}', np.round(np.abs(negative.sum() / slice_data[slice_data > 0].sum()) * 100, 3), "%")
-                print(f'Max {label}, ', slice_data.max(), f'Min {label}, ', slice_data.min())
-                print(f'Most negative {label}, ', slice_data.min(), "maximum negativity level", np.round(np.abs(slice_data.min() / slice_data.max()) * 100, 3), "%")
 
         
         del apodization_ISM, apodization_triangular, ssnr_calc, filtered_ft
-        del apodized_triangular, apodized_ISM, apodized_ISMp, apodized_triangular_ft, im_triangular, im_ISM, im_ISMp, slider_apodized, volume, axial_slice, lateral_slice, slice_data, negative
+        del apodized_triangular, apodized_ISM, apodized_ISMp, apodized_triangular_ft, im_triangular, im_ISM, im_ISMp, slider_apodized, volume, axial_slice, lateral_slice
     except FileNotFoundError as e:
         print(e, "Skipping dense reconstruction moving to the sparse one...")
